@@ -12,7 +12,9 @@ import http.client
 import ipaddress
 import json
 import os
+import re
 import socket
+import struct
 import sqlite3
 import ssl
 import threading
@@ -26,11 +28,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import netinfo
 
-VERSION = "0.4.0"  # keep the same as version in umbrel-app.yml
+VERSION = "0.5.0"  # keep the same as version in umbrel-app.yml
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "netreport.sqlite")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 GEO_DIR = os.path.join(DATA_DIR, "geo")
+LIVE_JS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live.js")
 LISTEN_PORT = int(os.environ.get("PORT", "8080"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 KEEP_DAYS = 60
@@ -280,6 +283,47 @@ def reverse_name(ip):
         return name
 
 
+def firewall_name(server, ip, port=53):
+    """Ask the firewall's own DNS what it calls a home address. This app's usual DNS may not be the firewall."""
+    qid = os.urandom(2)
+    q = b"".join(bytes([len(x)]) + x.encode() for x in ipaddress.ip_address(ip).reverse_pointer.split(".")) + b"\0"
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(2)
+            s.connect((server, port))
+            s.send(qid + b"\x01\0\0\x01\0\0\0\0\0\0" + q + b"\0\x0c\0\x01")
+            data = s.recv(4096)
+        if data[:2] != qid or data[3] & 15:
+            return ""
+        pos = 12 + len(q) + 4
+        for _ in range(struct.unpack(">H", data[6:8])[0]):
+            pos = _dns_name(data, pos)[1]
+            kind, _, _, size = struct.unpack(">HHIH", data[pos:pos + 10])
+            pos += 10
+            if kind == 12:
+                return re.sub(r"[^A-Za-z0-9_. -]", "", _dns_name(data, pos)[0])[:80]
+            pos += size
+    except (OSError, ValueError, IndexError, struct.error):
+        pass
+    return ""
+
+
+def _dns_name(data, pos):
+    """(name, position after it), following the compression pointers DNS uses."""
+    out, end = [], None
+    for _ in range(64):
+        n = data[pos]
+        if n & 192:
+            end = end or pos + 2
+            pos = (n & 63) << 8 | data[pos + 1]
+        elif n:
+            out.append(data[pos + 1:pos + 1 + n].decode("ascii", "ignore"))
+            pos += 1 + n
+        else:
+            return ".".join(out), end or pos + 1
+    raise ValueError("bad name")
+
+
 def to_int(v, default=0):
     try:
         return int(v)
@@ -287,15 +331,19 @@ def to_int(v, default=0):
         return default
 
 
+MAC = re.compile("[0-9a-f]{2}(:[0-9a-f]{2}){5}")
+
+
 def parse_names(text):
-    """Lines like '192.168.1.20 Office printer' -> {ip: name}. Also returns the lines that make no sense."""
+    """Lines like '192.168.1.20 Office printer' or 'a0:b1:c2:d3:e4:f5 Phone' -> {address: name}. Also returns the lines that make no sense."""
     names, bad = {}, []
     for line in (text or "").splitlines():
         parts = line.replace(",", " ").replace("\t", " ").split(None, 1)
         if not parts:
             continue
         try:
-            names[str(ipaddress.ip_address(parts[0]))] = parts[1].strip()[:60]
+            mac = parts[0].lower().replace("-", ":")
+            names[mac if MAC.fullmatch(mac) else str(ipaddress.ip_address(parts[0]))] = parts[1].strip()[:60]
         except (ValueError, IndexError):
             bad.append(line.strip()[:60])
     return names, bad
@@ -321,15 +369,18 @@ def optional_api(cfg, path, label):
         return None
 
 
-def collect_devices(cfg, conn, now):
+def collect_devices(cfg, conn, now, full=True):
+    """full also asks for reservations and leases, and for names of every unnamed device. Otherwise only who is
+    connected now, and names for devices never seen before, so a new device shows up within a minute."""
     rows = {}
-    hosts = optional_api(cfg, "/api/dnsmasq/settings/search_host?rowCount=1000", "Device names (DHCP reservations)")
+    known = {d["mac"]: d for d in conn.execute("SELECT mac, reserved FROM devices")}
+    hosts = full and optional_api(cfg, "/api/dnsmasq/settings/search_host?rowCount=1000", "Device names (DHCP reservations)")
     for h in (hosts or {}).get("rows", []):
         mac = (h.get("hwaddr") or "").lower()
         if mac:
             rows[mac] = {"ip": h.get("ip", ""), "name": h.get("host") or h.get("descr") or "", "vendor": "", "reserved": 1}
-    leases = optional_api(cfg, "/api/dnsmasq/leases/search?rowCount=1000", "Devices (DHCP leases)")
-    if leases is not None:
+    leases = full and optional_api(cfg, "/api/dnsmasq/leases/search?rowCount=1000", "Devices (DHCP leases)")
+    if leases:
         leases = leases.get("rows", [])
         for l in leases:
             mac = (l.get("hwaddr") or "").lower()
@@ -344,18 +395,23 @@ def collect_devices(cfg, conn, now):
             if a.get("intf") != cfg["lan_if"]:
                 continue
             mac = (a.get("mac") or "").lower()
+            if not mac:
+                continue
             r = rows.setdefault(mac, {"ip": "", "name": "", "vendor": "", "reserved": 0})
+            r["here"] = True
             r["ip"] = a.get("ip") or r["ip"]
             r["vendor"] = r["vendor"] or a.get("manufacturer") or ""
             r["name"] = r["name"] or (a.get("hostname") or "").split(".")[0]
     except ApiError as e:
         STATUS["errors"]["Devices (needs: Diagnostics: ARP Table)"] = str(e)
+        for r in rows.values():
+            r["here"] = True  # cannot tell who is connected, so go by the leases
 
     # Names for devices the API did not name: ask the firewall's DNS (e.g. 192.168.1.20 -> nas.internal).
     def ptr(ip):
-        return reverse_name(ip).split(".")[0]
+        return ((cfg.get("firewall_ip") and firewall_name(cfg["firewall_ip"], ip)) or reverse_name(ip)).split(".")[0]
 
-    unnamed = [r for r in rows.values() if r["ip"] and not r["name"]]
+    unnamed = [r for mac, r in rows.items() if r["ip"] and not r["name"] and (full or mac not in known)]
     if unnamed:
         socket.setdefaulttimeout(3)
         with ThreadPoolExecutor(8) as pool:
@@ -363,13 +419,15 @@ def collect_devices(cfg, conn, now):
                 if name and name != r["ip"]:
                     r["name"] = name
     for mac, r in rows.items():
+        if not full and mac in known:
+            r["reserved"] = known[mac]["reserved"]
         conn.execute(
             """INSERT INTO devices(mac, ip, name, vendor, reserved, first_seen, last_seen) VALUES (?,?,?,?,?,?,?)
                ON CONFLICT(mac) DO UPDATE SET ip=excluded.ip,
                  name=CASE WHEN excluded.name<>'' THEN excluded.name ELSE devices.name END,
                  vendor=CASE WHEN excluded.vendor<>'' THEN excluded.vendor ELSE devices.vendor END,
-                 reserved=excluded.reserved, last_seen=excluded.last_seen""",
-            (mac, r["ip"], r["name"], r["vendor"], r["reserved"], now, now))
+                 reserved=excluded.reserved, last_seen=MAX(devices.last_seen, excluded.last_seen)""",
+            (mac, r["ip"], r["name"], r["vendor"], r["reserved"], now, now if r.get("here") else 0))
 
 
 def classify_fw(cfg, r):
@@ -544,8 +602,9 @@ def collect_once():
             with db() as conn:
                 collect_firewall(cfg, conn)
                 collect_dns(cfg, conn)
-                if now - to_int(meta_get(conn, "devices_at", 0)) > 600:
-                    collect_devices(cfg, conn, now)
+                full = now - to_int(meta_get(conn, "devices_at", 0)) > 600
+                collect_devices(cfg, conn, now, full)
+                if full:
                     meta_set(conn, "devices_at", now)
                 collect_flows(cfg, conn, now)
                 collect_plays(cfg, conn, now)
@@ -613,12 +672,19 @@ def build_report(period):
         offset = to_int(meta_get(conn, "utc_offset", 0))
         names = {}
         labels = parse_names(cfg.get("names"))[0]
+        firewall = urllib.parse.urlparse(cfg["url"]).hostname
+        unnamed = []
         for d in conn.execute("SELECT * FROM devices ORDER BY last_seen"):
             if d["ip"]:
                 d = dict(d)
-                d["name"] = labels.get(d["ip"]) or ("" if d["name"] == "*" else d["name"])
+                d["labeled"] = d["mac"] in labels or d["ip"] in labels
+                d["name"] = labels.get(d["mac"]) or labels.get(d["ip"]) or ("" if d["name"] == "*" else d["name"]) or ("OPNsense firewall" if d["ip"] == firewall else "")
                 names[d["ip"]] = d
+                if not d["name"] and d["last_seen"] > since:
+                    unnamed.append(d)
         for ip, label_ in labels.items():
+            if MAC.fullmatch(ip):
+                continue
             names.setdefault(ip, {"ip": ip, "name": label_, "vendor": "", "mac": "", "reserved": 1, "first_seen": 0, "last_seen": 0})
         rdns = {r["ip"]: r["name"] for r in conn.execute("SELECT ip, name FROM rdns")}
         q = lambda sql, *a: conn.execute(sql, a).fetchall()
@@ -683,7 +749,21 @@ def build_report(period):
                      GROUP BY src, dst, dport ORDER BY n DESC LIMIT 15""", since)
         new_devs = q("""SELECT * FROM devices WHERE first_seen>? AND reserved=0 ORDER BY first_seen DESC""",
                      max(since, to_int(meta_get(conn, "first_run", now)) + 3600))
+        new_devs = [d for d in new_devs if not (d["mac"] in labels or d["ip"] in labels)]  # naming one means you know it
         first_run = to_int(meta_get(conn, "first_run", now))
+        for d in unnamed:
+            # Traffic is known by address. If another device has this address now, it is not this one's traffic.
+            d["current"] = names[d["ip"]]["mac"] == d["mac"]
+            d["is_new"] = d["first_seen"] > max(since, first_run + 3600)
+            d["domains"], d["owners"] = [], {}
+            if d["current"]:
+                d["domains"] = [x["domain"] for x in q("""SELECT domain, SUM(count) n FROM (
+                    SELECT domain, count FROM dns_daily WHERE client=? AND day>=? UNION ALL SELECT domain, count FROM dns_blocked WHERE client=? AND hour>=?)
+                    GROUP BY domain ORDER BY n DESC""", d["ip"], day_of(since, offset), d["ip"], hour_of(since))]
+                for x in q("SELECT dst, SUM(bytes) b FROM flows WHERE src=? AND hour>=? GROUP BY dst", d["ip"], hour_of(since)):
+                    o = netinfo.ip_info(x["dst"])["owner"] or "Unknown owner"
+                    d["owners"][o] = d["owners"].get(o, 0) + (x["b"] or 0)
+        unnamed.sort(key=lambda d: (not d["is_new"], -(d["first_seen"] if d["is_new"] else 0), ipaddress.ip_address(d["ip"])))
         trends = build_trends(conn, period, now, offset, first_run)
         dev_dns = {r["client"]: r for r in q("SELECT client, SUM(total) t, SUM(blocked) b FROM dns_client WHERE hour>=? GROUP BY client", hour_of(since))}
         dev_bytes = {r["src"]: r["b"] for r in q("SELECT src, SUM(bytes) b FROM flows WHERE hour>=? GROUP BY src", hour_of(since))}
@@ -696,7 +776,7 @@ def build_report(period):
                 plex_visitors=plex_visitors, plex_bytes=plex_bytes, who=who, people=people, other_in=other_in, dns_tot=dns_tot,
                 top_blocked=top_blocked, blocked_by_dev=blocked_by_dev, dev_top_blocked=dev_top_blocked,
                 out_by_dev=out_by_dev, out_dest=out_dest, top_domains=top_domains, bypass=bypass, risky=risky,
-                new_devs=new_devs, first_run=first_run)
+                new_devs=new_devs, first_run=first_run, unnamed=unnamed)
 
 
 def by_country(rows):
@@ -883,17 +963,21 @@ a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
 textarea{width:100%;min-height:140px;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink);font:14px/1.5 ui-monospace,Consolas,monospace}
 dl{display:grid;grid-template-columns:minmax(120px,max-content) 1fr;gap:6px 18px;margin:0}dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}
 .two{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:0 28px}
-.who{min-width:150px}
+.who{min-width:150px}.fact{white-space:nowrap}[hidden]{display:none!important}
+.tag{display:inline-block;margin:4px 4px 0 0;padding:1px 7px;border:1px solid var(--ok);border-radius:6px;font-size:12px;color:var(--ok)}.tag.off{border-color:var(--line);color:var(--muted)}.tag.new{border-color:var(--warn);color:var(--warn)}
 footer{color:var(--muted);font-size:13px;margin-top:24px}footer a{color:var(--muted)}
 """
 
 
-def page(title, body):
+def page(title, body, live=False):
+    script, mark = ('<script src="/live.js" defer></script>', " data-live") if live else ("", "")
+    if live:
+        body = '<div id="stale" class="err" hidden>This page could not update just now, so it may be out of date. It keeps trying. If this stays, reload the page.</div>' + body
     return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{E(title)}</title><style>{CSS}</style></head><body><main>{body}</main></body></html>"""
+<title>{E(title)}</title><style>{CSS}</style>{script}</head><body><main{mark}>{body}</main></body></html>"""
 
 
-# ---------------------------------------------------------------- charts (plain HTML and CSS; the page allows no scripts)
+# ---------------------------------------------------------------- charts (plain HTML and CSS, no scripts)
 
 def nice_ticks(top):
     """Round axis values from 0 to at least top, in at most five steps."""
@@ -982,6 +1066,43 @@ def render_trends(r):
             + "</div></section>")
 
 
+def render_unnamed(r):
+    now, off = r["now"], r["offset"]
+    skips = {x["src"] for x in r["bypass"]}
+    risky = {x["src"] for x in r["risky"]}
+    rows = []
+    for d in r["unnamed"]:
+        ip, mac = d["ip"], d["mac"]
+        kind = netinfo.device_kind(d["vendor"], mac)
+        guess = kind[0].upper() + kind[1:] if kind else (d["vendor"] + " device" if d["vendor"] else "Unknown device")
+        tags = '<span class="tag new">New</span>' if d["is_new"] else ""
+        tags += '<span class="tag">Connected now</span>' if now - d["last_seen"] < 300 else '<span class="tag off">Not connected</span>'
+        hard = E(d["vendor"]) or ("Maker hidden" if netinfo.is_private_mac(mac) else "Maker unknown")
+        if netinfo.is_private_mac(mac):
+            hard += '<br><span class="muted">Uses a made-up address for privacy. Normal for phones, tablets and newer laptops</span>'
+        like = netinfo.looks_like(d["domains"])[:2]
+        clues = f'<b>Acts like:</b> {E("; ".join(like))}<br>' if like else ""
+        clues += dom_inline(r, d["domains"][:4]) or '<span class="muted">No name lookups seen</span>'
+        top = sorted(d["owners"].items(), key=lambda kv: -kv[1])[:3]
+        talks = "<br>".join(f'{E(o)} <span class="muted">{fmt_bytes(b)}</span>' for o, b in top) or '<span class="muted">No traffic totals yet</span>'
+        dns = r["dev_dns"].get(ip) if d["current"] else None
+        did = [f'{fmt_bytes(r["dev_bytes"].get(ip, 0) if d["current"] else 0)} of data', f'{dns["t"] if dns else 0:,} lookups, {dns["b"] if dns else 0:,} blocked']
+        if d["current"] and ip in risky:
+            did.append("<b>Used a risky port</b>")
+        if d["current"] and ip in skips:
+            did.append("Skips your ad blocking")
+        rows.append([f'<div class="who">{link("/device", r["period"], f"<b>{E(guess)}</b>", ip=ip)}<br>{tags}</div>',
+                     f'{E(ip)}<br><span class="muted">{E(mac)}</span><br>{hard}', clues, talks, f'<div class="fact">{"<br>".join(did)}</div>',
+                     f'<div class="fact">First {fmt_time(d["first_seen"], off)}<br><span class="muted">Last {ago(d["last_seen"], now)}</span></div>',
+                     f'<a href="/setup?{E(urllib.parse.urlencode({"add": mac}))}#names" class="fact">Name it</a>'])
+    n = len(rows)
+    return ('<section class="card"><h2>Unidentified devices' + (f' <span class="ver">{n}</span>' if n else "") + '</h2>'
+            '<p class="why">Devices on your network that have no name yet, newest first. A new device appears here within about a minute or two, and leaves the list once it has a name. '
+            '"Acts like" is a guess from the names it looks up. To work out which is which, turn a device\'s Wi-Fi off, wait about 20 minutes, and see which one stops being connected.</p>'
+            + table(["Probably", "Address and maker", "Clues", "Talks to most", "Activity", "Seen", ""], rows,
+                    "Every device seen in this period has a name.") + "</section>")
+
+
 def render_report(r):
     cfg, now, off = r["cfg"], r["now"], r["offset"]
     nav = "".join(f'<a href="?period={k}" class="{"on" if k == r["period"] else ""}">{k}</a>' for k in PERIODS)
@@ -1031,6 +1152,8 @@ def render_report(r):
     if not items:
         items.append('<div class="okmsg">Nothing unusual found: no unexpected incoming connections, no risky outgoing connections, and no new devices.</div>')
     out.append('<section class="card"><h2>Worth a look</h2><p class="why">Things that are not necessarily bad, but are unusual for a home network.</p>' + "".join(items) + "</section>")
+
+    out.append(render_unnamed(r))
 
     # plex
     named = bool(cfg["tautulli_url"] and cfg["tautulli_key"])
@@ -1120,9 +1243,9 @@ def render_report(r):
                + "</section>")
 
     last = f'Updated {ago(STATUS["last_run"], now)}' if STATUS["last_run"] else "Waiting for first update"
-    out.append(f'<footer>{last}, refreshes every {POLL_SECONDS} seconds. Read-only: this app cannot change anything on your firewall. '
+    out.append(f'<footer>{last}, and this page updates itself every minute. Traffic totals are added once an hour. Read-only: this app cannot change anything on your firewall. '
                f'Keeps {KEEP_DAYS} days of history. <a href="/setup">Settings</a><br>{geo_note()}</footer>')
-    return page("Network Report", "".join(out))
+    return page("Network Report", "".join(out), live=True)
 
 
 NO_GEO = "No location information yet."
@@ -1149,7 +1272,7 @@ def facts(pairs):
 
 def detail_page(r, title, sub, body):
     nav = f'<nav><a href="/?period={r["period"]}">Back to report</a></nav>'
-    return page(title, f'<div class="top"><div><h1>{E(title)}</h1><p class="sub">{sub}</p></div>{nav}</div>{body}<footer>{geo_note()}</footer>')
+    return page(title, f'<div class="top"><div><h1>{E(title)}</h1><p class="sub">{sub}</p></div>{nav}</div>{body}<footer>{geo_note()}</footer>', live=True)
 
 
 def card(title, why, body):
@@ -1299,7 +1422,7 @@ def render_setup(cfg, msg="", ok=False):
 {field("tautulli_key", "Tautulli API key", "password", "In Tautulli: Settings, Web Interface, API key. Tautulli has no read-only keys, so keep this one private. This app only reads the play history, and does not store what was watched")}
 <label for="names">Device names</label>
 <textarea id="names" name="names" spellcheck="false" placeholder="192.168.1.20 Office printer">{E(cfg.get("names", ""))}</textarea>
-<div class="muted">One per line: the address, a space, then the name you want to see. Best for devices whose address never changes.</div>
+<div class="muted">One per line: the address, a space, then the name you want to see. A hardware address, like a0:b1:c2:d3:e4:f5, keeps working when the device gets a different network address.</div>
 <button type="submit">Save and test</button></form>{fp}<p><a href="/">Back to report</a></p>"""
     return page("Network Report settings", body)
 
@@ -1319,7 +1442,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'self'")
+        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'self'")
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -1331,7 +1454,14 @@ class Handler(BaseHTTPRequestHandler):
         cfg = load_config()
         if u.path == "/health":
             return self.send(200, "ok", "text/plain")
+        if u.path == "/live.js":
+            with open(LIVE_JS, encoding="utf-8") as f:
+                return self.send(200, f.read(), "text/javascript; charset=utf-8")
         if u.path == "/setup" or (u.path == "/" and not cfg["key"]):
+            mac = qs.get("add", [""])[0].strip().lower()
+            if MAC.fullmatch(mac) and mac not in parse_names(cfg["names"])[0]:
+                cfg["names"] = (cfg["names"].rstrip() + "\n" + mac + " ").lstrip()
+                return self.send(200, render_setup(cfg, f"Type a name at the end of the last line under Device names, after {mac}, then click Save and test.", ok=True))
             return self.send(200, render_setup(cfg))
         if u.path in ("/", "/device", "/ip", "/domain", "/person") and cfg["key"]:
             try:

@@ -445,6 +445,27 @@ VENDORS = [
 ]
 
 
+# (what the device probably is, names that such a device looks up). Clues, not proof: a phone app can use these too.
+CLUES = [
+    ("Yoto children's audio player", "yotoplay.com"), ("Sleep Number bed", "sleepiq.com"), ("ecobee thermostat", "ecobee.com"),
+    ("Rain Bird sprinkler controller", "rainbird.com"), ("PlayStation", "playstation.net"), ("Nintendo console", "nintendo.net"),
+    ("smart-home gadget that uses Tuya", "tuyaus.com tuyacloud.com tuyaeu.com"), ("Tesla car or charger", "teslamotors.com tesla.services"),
+    ("HP printer", "hpeprint.com hpconnected.com"), ("Echo or Fire TV", "amazonalexa.com firetvcaptiveportal.com device-metrics-us.amazon.com"),
+    ("Roku TV or player", "rokutime.com scribe.logs.roku.com"), ("Ring doorbell or camera", "ring.devices.a2z.com"),
+    ("Samsung TV", "samsungcloudsolution.com samsungcloudsolution.net"), ("Samsung phone or tablet", "samsungdm.com samsungcloud.com"),
+    ("iPhone, iPad, Mac or other Apple device", "push.apple.com ls.apple.com icloud.com captive.apple.com"),
+    ("Android phone, tablet or TV", "connectivitycheck.gstatic.com mtalk.google.com android.clients.google.com android.googleapis.com"),
+    ("Windows computer", "msftconnecttest.com windowsupdate.com delivery.mp.microsoft.com settings-win.data.microsoft.com"),
+    ("Ubuntu Linux computer", "connectivity-check.ubuntu.com ntp.ubuntu.com"),
+]
+
+
+def looks_like(names):
+    """Guesses from the names a device looks up, most telling first."""
+    names = [n.lower().rstrip(".") for n in names]
+    return [kind for kind, ends in CLUES if any(n == e or n.endswith("." + e) for e in ends.split() for n in names)]
+
+
 def is_private_mac(mac):
     try:
         return bool(int(mac[:2], 16) & 2)

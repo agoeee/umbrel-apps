@@ -4,7 +4,7 @@ storage:
   dataRoot: data
 category: networking
 name: Network Report
-version: "0.4.0"
+version: "0.5.0"
 tagline: A plain-English report of what your OPNsense firewall blocks and sees
 icon: https://raw.githubusercontent.com/agoeee/umbrel-apps/main/homelab-netreport/icon.svg
 description: >-
@@ -17,7 +17,7 @@ description: >-
   It keeps 60 days of history on your Umbrel and never changes anything on the firewall.
   You connect it with an OPNsense API key belonging to a user that can only view reports.
   If you use Tautulli, it can also show which Plex user and device is behind each address.
-releaseNotes: "Shows who is behind each Plex address, and which devices they use, by reading the play history from Tautulli. Optional: add your Tautulli address and API key in Settings."
+releaseNotes: "Adds a list of unidentified devices with every clue about what they are. Open pages now update themselves every minute, and new devices show up within a minute or two."
 developer: homelab
 website: https://opnsense.org
 dependencies: []

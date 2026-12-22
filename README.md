@@ -8,6 +8,7 @@ A plain-English report of what an OPNsense firewall blocks and sees:
 
 - **Worth a look**: unexpected incoming connections, devices using risky ports, devices skipping the firewall's DNS (and its ad blocking), and new devices.
 - **Plex remote access**: every internet address that connected to Plex, how often, and how much data. With Tautulli connected, also who it was and on which device.
+- **Unidentified devices**: every device without a name, with its maker, what it acts like, who it talks to and when it first appeared.
 - **Your devices**: what each one probably is, with a page showing the companies and countries it talks to.
 - **Blocked from the internet**: what scanners were looking for, and who knocked most.
 - **Ads & trackers blocked**: the top blocked domains, and which devices tried to reach them.
