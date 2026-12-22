@@ -4,7 +4,7 @@ storage:
   dataRoot: data
 category: networking
 name: Network Report
-version: "0.2.1"
+version: "0.2.2"
 tagline: A plain-English report of what your OPNsense firewall blocks and sees
 icon: https://raw.githubusercontent.com/agoeee/umbrel-apps/main/homelab-netreport/icon.svg
 description: >-
@@ -14,9 +14,9 @@ description: >-
   which devices send the most data and where, and anything unusual worth a look.
 
 
-  It keeps 30 days of history on your Umbrel and never changes anything on the firewall.
+  It keeps 60 days of history on your Umbrel and never changes anything on the firewall.
   You connect it with an OPNsense API key belonging to a user that can only view reports.
-releaseNotes: "Adds the app logo, shows the app version, and says at the top of the report when owners and locations are not available."
+releaseNotes: "Keeps 60 days of history instead of 31, and adds a 60-day view to the report."
 developer: homelab
 website: https://opnsense.org
 dependencies: []

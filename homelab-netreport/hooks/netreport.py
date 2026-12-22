@@ -25,14 +25,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import netinfo
 
-VERSION = "0.2.1"  # keep the same as version in umbrel-app.yml
+VERSION = "0.2.2"  # keep the same as version in umbrel-app.yml
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "netreport.sqlite")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 GEO_DIR = os.path.join(DATA_DIR, "geo")
 LISTEN_PORT = int(os.environ.get("PORT", "8080"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
-KEEP_DAYS = 31
+KEEP_DAYS = 60
 
 DEFAULT_CONFIG = {
     "url": "https://192.168.1.1",
@@ -511,7 +511,8 @@ def collector_loop():
 
 # ---------------------------------------------------------------- report data
 
-PERIODS = {"24h": (86400, "the last 24 hours"), "7d": (7 * 86400, "the last 7 days"), "30d": (30 * 86400, "the last 30 days")}
+PERIODS = {"24h": (86400, "the last 24 hours"), "7d": (7 * 86400, "the last 7 days"), "30d": (30 * 86400, "the last 30 days"),
+           "60d": (60 * 86400, "the last 60 days")}
 
 
 def build_report(period):
