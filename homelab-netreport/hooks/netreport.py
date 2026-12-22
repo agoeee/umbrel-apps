@@ -2,7 +2,8 @@
 
 Runs inside an Umbrel app. Python standard library only.
 It reads (never changes) OPNsense through its API with a read-only key, keeps a
-30-day history in SQLite under /data, and serves one report page on port 8080.
+60-day history in SQLite under /data, and serves one report page on port 8080.
+Optionally it reads the play history from Tautulli, to put names to Plex visitors.
 """
 
 import hashlib
@@ -25,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import netinfo
 
-VERSION = "0.3.0"  # keep the same as version in umbrel-app.yml
+VERSION = "0.4.0"  # keep the same as version in umbrel-app.yml
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "netreport.sqlite")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
@@ -33,6 +34,7 @@ GEO_DIR = os.path.join(DATA_DIR, "geo")
 LISTEN_PORT = int(os.environ.get("PORT", "8080"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 KEEP_DAYS = 60
+PLAY_DAYS = 365  # Plex plays are kept longer, so someone who rarely watches is still recognized
 
 DEFAULT_CONFIG = {
     "url": "https://192.168.1.1",
@@ -45,6 +47,8 @@ DEFAULT_CONFIG = {
     "plex_port_outside": "32400",
     "plex_port_inside": "32400",
     "names": "",
+    "tautulli_url": "",
+    "tautulli_key": "",
 }
 
 # Plain-English names for the ports that scanners and malware look for.
@@ -147,6 +151,8 @@ CREATE TABLE IF NOT EXISTS flows (hour INT, src TEXT, dst TEXT, bytes INT, PRIMA
 CREATE TABLE IF NOT EXISTS devices (mac TEXT PRIMARY KEY, ip TEXT, name TEXT, vendor TEXT,
     reserved INT, first_seen INT, last_seen INT);
 CREATE TABLE IF NOT EXISTS rdns (ip TEXT PRIMARY KEY, name TEXT, ts INT);
+CREATE TABLE IF NOT EXISTS plays (id INTEGER PRIMARY KEY, ts INT, user TEXT, ip TEXT, player TEXT, platform TEXT);
+CREATE INDEX IF NOT EXISTS plays_ip ON plays(ip);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 """
 
@@ -211,6 +217,42 @@ def api_get(cfg, path, timeout=60):
         if isinstance(data, dict) and data.get("errorMessage"):
             raise ApiError(data["errorMessage"])
         return data
+    finally:
+        conn.close()
+
+
+def tautulli_history(cfg, after, length, timeout=30):
+    """Play history from Tautulli. This is the only thing the app ever asks it for.
+
+    Tautulli has no read-only keys, so the key goes in a header (never in the address, where it could
+    end up in logs), and is not sent unencrypted to an address outside the home. Redirects are not followed.
+    """
+    u = urllib.parse.urlparse(cfg["tautulli_url"])
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ApiError("the address must look like http://192.168.1.10:8181")
+    host = socket.gethostbyname(u.hostname)
+    if u.scheme == "http" and is_public(host):
+        raise ApiError("the address must be on your home network, or start with https://")
+    if u.scheme == "https":
+        conn = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=timeout)
+    else:
+        conn = http.client.HTTPConnection(host, u.port or 80, timeout=timeout)
+    query = urllib.parse.urlencode({"cmd": "get_history", "grouping": 0, "include_activity": 0, "after": after,
+                                    "order_column": "date", "order_dir": "desc", "start": 0, "length": length})
+    try:
+        conn.request("GET", u.path.rstrip("/") + "/api/v2?" + query, headers={"X-Api-Key": cfg["tautulli_key"], "Accept": "application/json"})
+        resp = conn.getresponse()
+        body = resp.read()
+        if resp.status in (401, 403):
+            raise ApiError("it did not accept the API key (this needs Tautulli 2.18 or newer)")
+        if resp.status != 200:
+            raise ApiError(f"HTTP {resp.status}")
+        answer = json.loads(body)["response"]
+        if answer.get("result") != "success":
+            raise ApiError(answer.get("message") or "it returned an error")
+        return answer["data"]["data"]
+    except (KeyError, TypeError, ValueError, http.client.HTTPException):
+        raise ApiError("the answer did not look like Tautulli; check the address")
     finally:
         conn.close()
 
@@ -435,6 +477,26 @@ def collect_flows(cfg, conn, now):
         meta_set(conn, "flows_done_hour", h)
 
 
+def collect_plays(cfg, conn, now):
+    """Who played something on Plex, from which address and on what. Titles are deliberately not stored."""
+    known = to_int(meta_get(conn, "plays_at", 0))
+    if not (cfg["tautulli_url"] and cfg["tautulli_key"]) or now - known < 300:
+        return
+    back = now - known + 2 * 86400 if known else PLAY_DAYS * 86400
+    after = datetime.fromtimestamp(now - back, timezone.utc).strftime("%Y-%m-%d")
+    try:
+        rows = tautulli_history(cfg, after, 20000)
+    except (ApiError, OSError) as e:
+        STATUS["errors"]["Plex names (Tautulli)"] = str(e)
+        return
+    for r in rows:
+        ts, user = to_int(r.get("stopped")) or to_int(r.get("started")) or to_int(r.get("date")), r.get("friendly_name") or r.get("user")
+        if r.get("row_id") and ts and user:
+            conn.execute("INSERT OR REPLACE INTO plays(id, ts, user, ip, player, platform) VALUES (?,?,?,?,?,?)",
+                         (to_int(r["row_id"]), ts, str(user)[:80], str(r.get("ip_address") or ""), str(r.get("player") or "")[:80], str(r.get("platform") or "")[:40]))
+    meta_set(conn, "plays_at", now)
+
+
 def lookup_names(conn, now):
     """Reverse-DNS a few of the most relevant internet addresses so people see names, not numbers."""
     since = now - 7 * 86400
@@ -462,6 +524,7 @@ def prune(conn, now):
     for t, col in (("dns_blocked", "hour"), ("dns_daily", "day"), ("dns_client", "hour"), ("flows", "hour")):
         conn.execute(f"DELETE FROM {t} WHERE {col}<?", (cut,))
     conn.execute("DELETE FROM rdns WHERE ts<?", (cut,))
+    conn.execute("DELETE FROM plays WHERE ts<?", (now - PLAY_DAYS * 86400,))
 
 
 def collect_once():
@@ -485,6 +548,7 @@ def collect_once():
                     collect_devices(cfg, conn, now)
                     meta_set(conn, "devices_at", now)
                 collect_flows(cfg, conn, now)
+                collect_plays(cfg, conn, now)
                 if now - to_int(meta_get(conn, "rdns_at", 0)) > 900:
                     lookup_names(conn, now)
                     meta_set(conn, "rdns_at", now)
@@ -569,6 +633,21 @@ def build_report(period):
                              GROUP BY src ORDER BY last DESC""", since)
         plex_bytes = {r["dst"]: r["b"] for r in q(
             "SELECT dst, SUM(bytes) b FROM flows WHERE src=? AND hour>=? GROUP BY dst", cfg["plex_ip"], hour_of(since))}
+        # who: address -> people who played something from it, most recent first (over PLAY_DAYS, not just this period)
+        who = {}
+        for x in q("""SELECT ip, user, COUNT(*) n, MAX(ts) last, GROUP_CONCAT(DISTINCT player) players FROM plays
+                      GROUP BY ip, user ORDER BY last DESC"""):
+            who.setdefault(x["ip"], []).append(x)
+        people = {}
+        for x in q("SELECT user, ip, player, COUNT(*) n, MAX(ts) last FROM plays WHERE ts>? GROUP BY user, ip, player ORDER BY last DESC", since):
+            m = people.setdefault(x["user"], dict(n=0, last=x["last"], players=[], home=0, away=set()))
+            m["n"] += x["n"]
+            if x["player"] and x["player"] not in m["players"]:
+                m["players"].append(x["player"])
+            if is_public(x["ip"]):
+                m["away"].add(x["ip"])
+            else:
+                m["home"] += x["n"]
         other_in = q("""SELECT src, dst, dport, proto, label, COUNT(*) n, MAX(ts) last FROM fw WHERE kind='wan_pass' AND ts>?
                         GROUP BY src, dst, dport ORDER BY n DESC LIMIT 20""", since)
 
@@ -614,7 +693,7 @@ def build_report(period):
     return dict(dev_dns=dev_dns, dev_bytes=dev_bytes, out_countries=by_country(out_by_ip), in_countries=by_country(in_by_ip),
                 cfg=cfg, period=period, label=label, secs=secs, now=now, offset=offset, names=names, rdns=rdns,
                 wan_total=wan_total, top_ports=top_ports, top_sources=top_sources, trends=trends,
-                plex_visitors=plex_visitors, plex_bytes=plex_bytes, other_in=other_in, dns_tot=dns_tot,
+                plex_visitors=plex_visitors, plex_bytes=plex_bytes, who=who, people=people, other_in=other_in, dns_tot=dns_tot,
                 top_blocked=top_blocked, blocked_by_dev=blocked_by_dev, dev_top_blocked=dev_top_blocked,
                 out_by_dev=out_by_dev, out_dest=out_dest, top_domains=top_domains, bypass=bypass, risky=risky,
                 new_devs=new_devs, first_run=first_run)
@@ -714,6 +793,26 @@ def net_inline(r, ip):
     return link("/ip", r["period"], E(text), addr=ip) + (f' <span class="muted">{E(i["country"])}</span>' if i["country"] else "")
 
 
+def person(r, user):
+    return link("/person", r["period"], f"<b>{E(user)}</b>", name=user)
+
+
+def short_list(items, most=3):
+    more = f' <span class="muted">+{len(items) - most} more</span>' if len(items) > most else ""
+    return E(", ".join(items[:most])) + more
+
+
+def who_cell(r, ip):
+    """The people who have played something from an internet address."""
+    found = r["who"].get(ip)
+    if found:
+        return '<div class="who">' + "<br>".join(f'{person(r, x["user"])}<br><span class="muted">{short_list((x["players"] or "").split(","))}; played {ago(x["last"], r["now"])}</span>'
+                           for x in found[:3]) + "</div>"
+    if owner_name(ip).lower().startswith("amazon"):
+        return '<span class="muted">Probably Plex itself, checking your server</span>'
+    return '<span class="muted">No match: nothing played from here</span>'
+
+
 def dom_cells(r, name):
     owner, use = netinfo.domain_info(name)
     who = f'{E(owner)}<br><span class="muted">{E(use)}</span>' if owner else '<span class="muted">not in the built-in list; open it for more</span>'
@@ -784,6 +883,7 @@ a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
 textarea{width:100%;min-height:140px;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink);font:14px/1.5 ui-monospace,Consolas,monospace}
 dl{display:grid;grid-template-columns:minmax(120px,max-content) 1fr;gap:6px 18px;margin:0}dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}
 .two{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:0 28px}
+.who{min-width:150px}
 footer{color:var(--muted);font-size:13px;margin-top:24px}footer a{color:var(--muted)}
 """
 
@@ -889,8 +989,8 @@ def render_report(r):
 
     if STATUS["errors"]:
         items = "".join(f"<li><b>{E(k)}:</b> {E(v)}</li>" for k, v in STATUS["errors"].items())
-        out.append(f'<div class="err">Some information could not be read from OPNsense. Sections that use it may be empty.<ul>{items}</ul>'
-                   f'"Permission denied" means the report user in OPNsense needs that permission added. <a href="/setup">Settings</a></div>')
+        out.append(f'<div class="err">Some information could not be read. Sections that use it may be empty.<ul>{items}</ul>'
+                   f'"Permission denied" from OPNsense means the report user in OPNsense needs that permission added. <a href="/setup">Settings</a></div>')
     if now - r["first_run"] < r["secs"]:
         out.append(f'<p class="muted">Collecting since {fmt_time(r["first_run"], off)}. Totals cover only that time.</p>')
 
@@ -933,18 +1033,30 @@ def render_report(r):
     out.append('<section class="card"><h2>Worth a look</h2><p class="why">Things that are not necessarily bad, but are unusual for a home network.</p>' + "".join(items) + "</section>")
 
     # plex
+    named = bool(cfg["tautulli_url"] and cfg["tautulli_key"])
     rows = []
     for v in r["plex_visitors"]:
-        rows.append([*net_cells(r, v["src"]), f'<span class="num">{v["n"]:,}</span>', fmt_time(v["first"], off),
+        rows.append([*([who_cell(r, v["src"])] if named else []), *net_cells(r, v["src"]), f'<span class="num">{v["n"]:,}</span>', fmt_time(v["first"], off),
                      f'{fmt_time(v["last"], off)}<br><span class="muted">{ago(v["last"], now)}</span>',
                      fmt_bytes(r["plex_bytes"].get(v["src"], 0)) if r["plex_bytes"].get(v["src"]) else '<span class="muted">-</span>'])
     out.append('<section class="card"><h2>Plex remote access</h2>'
                f'<p class="why">Every internet address that connected to Plex through your firewall (outside port {E(cfg["plex_port_outside"])}). '
                'Each person streaming usually shows up as one or two addresses: their home internet, or their phone network. '
-               'If you see far more addresses than people you share with, check <b>Plex → Settings → Users</b>.</p>'
-               + table(["Address", "Internet provider", "Approximate location", "Connections", "First seen", "Last seen", "Data exchanged"], rows,
+               'If you see far more addresses than people you share with, check <b>Plex → Settings → Manage Library Access</b>.'
+               + (' Names come from who has <b>played</b> something from that address in the past year, so a person who only browsed, or whose address changed, shows no match.'
+                  if named else ' To see names here, connect Tautulli in <a href="/setup">Settings</a>.') + '</p>'
+               + table((["Who"] if named else []) + ["Address", "Internet provider", "Approximate location", "Connections", "First seen", "Last seen", "Data exchanged"], rows,
                        "No one connected to Plex from the internet in this period.")
                + "</section>")
+    if named:
+        users = []
+        for user, m in r["people"].items():
+            places = (["home"] if m["home"] else []) + ([f'{len(m["away"])} internet address{"es" if len(m["away"]) > 1 else ""}'] if m["away"] else [])
+            users.append([person(r, user), short_list(m["players"], 4), E(" and ".join(places)), f'{m["n"]:,}', ago(m["last"], now)])
+        out.append('<section class="card"><h2>Who watches your Plex</h2>'
+                   '<p class="why">Everyone who played something in this period, from Tautulli. Click a person for all their devices and addresses. '
+                   'Many devices at many addresses can mean a login is being shared, or just someone who travels.</p>'
+                   + table(["Person", "Devices", "From", "Plays", "Last played"], users, "No one played anything in this period.") + "</section>")
 
     # devices
     devs = []
@@ -1087,6 +1199,32 @@ def render_device(r, ip):
     return detail_page(r, title, f'{E(ip) + ", " if title != ip else ""}{r["label"]}', body)
 
 
+def render_person(r, user):
+    """Everything known about one Plex user. Returns None for a name that has never played anything."""
+    now = r["now"]
+    with db() as conn:
+        ips = conn.execute("SELECT ip, COUNT(*) n, MAX(ts) last, GROUP_CONCAT(DISTINCT player) players FROM plays WHERE user=? GROUP BY ip ORDER BY last DESC", (user,)).fetchall()
+        devs = conn.execute("SELECT player, platform, COUNT(*) n, MAX(ts) last, COUNT(DISTINCT ip) a FROM plays WHERE user=? GROUP BY player, platform ORDER BY last DESC", (user,)).fetchall()
+    if not ips:
+        return None
+    seen = {v["src"]: v["last"] for v in r["plex_visitors"]}
+
+    def where(ip):
+        if is_public(ip):
+            return net_cells(r, ip)
+        return [dev_name(r, ip), "", "In your home"]
+
+    body = card("Devices", "Each device they have played something on in the past year.",
+                table(["Device", "Type", "Plays", "Addresses", "Last played"],
+                      [[f'<b>{E(x["player"]) or "unknown"}</b>', E(x["platform"]), f'{x["n"]:,}', f'{x["a"]:,}', ago(x["last"], now)] for x in devs], ""))
+    body += card("Addresses", "Where they played from in the past year. Phones and some internet providers change address often. "
+                 f'"Reached your Plex" is from your firewall, in {r["label"]}.',
+                 table(["Address", "Internet provider", "Approximate location", "Devices", "Plays", "Last played", "Reached your Plex"],
+                       [[*where(x["ip"]), short_list((x["players"] or "").split(","), 4), f'{x["n"]:,}', ago(x["last"], now),
+                         ago(seen[x["ip"]], now) if x["ip"] in seen else '<span class="muted">-</span>'] for x in ips], ""))
+    return detail_page(r, user, "Plex user, from Tautulli", body)
+
+
 def render_ip(r, ip):
     since, now = r["now"] - r["secs"], r["now"]
     i = netinfo.ip_info(ip)
@@ -1099,6 +1237,10 @@ def render_ip(r, ip):
                 "Locations are estimates: often the right country and region, less often the right city.", facts([
                     ("Owner", E(i["owner"]) or "unknown"), ("Approximate location", E(netinfo.place(i)) or "unknown"),
                     ("Name", E(r["rdns"].get(ip) or "")), ("Network number", f'AS{i["asn"]}' if i["asn"] else "")]))
+    if r["who"].get(ip):
+        body += card("Plex users at this address", "People who played something from here in the past year.",
+                     table(["Person", "Devices", "Plays", "Last played"],
+                           [[person(r, x["user"]), short_list((x["players"] or "").split(","), 6), f'{x["n"]:,}', ago(x["last"], now)] for x in r["who"][ip]], ""))
     body += card("Your devices that used it", "Data sent and received.",
                  table(["Device", "Data"], [[dev_name(r, x["src"]), fmt_bytes(x["b"])] for x in used], "None in this period."))
     body += card("What it tried from the internet", "Connections this address started toward your home.",
@@ -1153,6 +1295,8 @@ def render_setup(cfg, msg="", ok=False):
 {field("plex_port_outside", "Plex outside port", hint="The port you set in Plex → Remote Access")}
 {field("wan_if", "WAN interface name", hint="For example em0. See Interfaces, Assignments in OPNsense")}
 {field("lan_if", "LAN interface name", hint="For example igc0. See Interfaces, Assignments in OPNsense")}
+{field("tautulli_url", "Tautulli address (optional)", hint="Shows who is behind each Plex address. For example http://192.168.1.10:8181. Clear it to disconnect")}
+{field("tautulli_key", "Tautulli API key", "password", "In Tautulli: Settings, Web Interface, API key. Tautulli has no read-only keys, so keep this one private. This app only reads the play history, and does not store what was watched")}
 <label for="names">Device names</label>
 <textarea id="names" name="names" spellcheck="false" placeholder="192.168.1.20 Office printer">{E(cfg.get("names", ""))}</textarea>
 <div class="muted">One per line: the address, a space, then the name you want to see. Best for devices whose address never changes.</div>
@@ -1189,14 +1333,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, "ok", "text/plain")
         if u.path == "/setup" or (u.path == "/" and not cfg["key"]):
             return self.send(200, render_setup(cfg))
-        if u.path in ("/", "/device", "/ip", "/domain") and cfg["key"]:
+        if u.path in ("/", "/device", "/ip", "/domain", "/person") and cfg["key"]:
             try:
                 arg = lambda k: qs.get(k, [""])[0].strip()
                 r = build_report(arg("period"))
                 if u.path == "/":
                     return self.send(200, render_report(r))
-                if u.path == "/domain":
-                    body = render_domain(r, arg("name").lower())
+                if u.path in ("/domain", "/person"):
+                    body = render_domain(r, arg("name").lower()) if u.path == "/domain" else render_person(r, arg("name"))
                     if body:
                         return self.send(200, body)
                 else:
@@ -1227,6 +1371,14 @@ class Handler(BaseHTTPRequestHandler):
             bad = parse_names(new["names"])[1]
             if bad:
                 return self.send(200, render_setup(new, "These device name lines need an address, a space, then a name: " + "; ".join(bad[:5])))
+        if "tautulli_url" in form:
+            new["tautulli_url"] = form["tautulli_url"].rstrip("/")
+            if new["tautulli_url"] != cfg["tautulli_url"]:
+                new["tautulli_key"] = ""  # never send a saved key to a different address
+            if form.get("tautulli_key"):
+                new["tautulli_key"] = form["tautulli_key"]
+            if not new["tautulli_url"]:
+                new["tautulli_key"] = ""
         new["url"] = new["url"].rstrip("/")
         if not new["url"].startswith("https://"):
             return self.send(200, render_setup(new, "The OPNsense address must start with https://"))
@@ -1238,8 +1390,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, render_setup(new, f"OPNsense answered, but: {e}. Check the key, secret and the user's permissions."))
         except (OSError, ssl.SSLError) as e:
             return self.send(200, render_setup(new, f"Could not reach OPNsense at {new['url']}: {e}"))
+        if new["tautulli_url"]:
+            if not new["tautulli_key"]:
+                return self.send(200, render_setup(new, "Enter the Tautulli API key too, or clear the Tautulli address."))
+            try:
+                tautulli_history(new, datetime.now(timezone.utc).strftime("%Y-%m-%d"), 1, timeout=15)
+            except (ApiError, OSError) as e:
+                new["tautulli_key"] = cfg["tautulli_key"] if new["tautulli_url"] == cfg["tautulli_url"] else ""
+                return self.send(200, render_setup(new, f"Nothing was saved. Could not read from Tautulli: {e}"))
         save_config(new)
         with db() as conn:
+            if new["tautulli_url"] != cfg["tautulli_url"]:
+                conn.execute("DELETE FROM plays")
+                meta_set(conn, "plays_at", 0)
             if not meta_get(conn, "first_run"):
                 meta_set(conn, "first_run", int(time.time()))
         threading.Thread(target=collect_once, daemon=True).start()

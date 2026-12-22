@@ -7,7 +7,7 @@ A community app store for umbrelOS.
 A plain-English report of what an OPNsense firewall blocks and sees:
 
 - **Worth a look**: unexpected incoming connections, devices using risky ports, devices skipping the firewall's DNS (and its ad blocking), and new devices.
-- **Plex remote access**: every internet address that connected to Plex, how often, and how much data.
+- **Plex remote access**: every internet address that connected to Plex, how often, and how much data. With Tautulli connected, also who it was and on which device.
 - **Your devices**: what each one probably is, with a page showing the companies and countries it talks to.
 - **Blocked from the internet**: what scanners were looking for, and who knocked most.
 - **Ads & trackers blocked**: the top blocked domains, and which devices tried to reach them.
@@ -41,3 +41,11 @@ domain `1.168.192.in-addr.arpa`, server `127.0.0.1`, port `53053`. This sends re
 3. Open it and enter the OPNsense address (`https://192.168.1.1`), the API key and the secret, plus your Plex server's address and outside port.
 
 The first report fills in over the next hour. Traffic totals are added once an hour.
+
+### 4. Optional: names for Plex visitors
+
+If you run [Tautulli](https://tautulli.com) 2.18 or newer, enter its address and API key in the app's **Settings** page. The key is in Tautulli under **Settings, Web Interface, API key**.
+
+- Tautulli has no read-only keys, so this key could do more than read. The app only requests the play history, and keeps the key in its own settings file on the Umbrel.
+- It stores the user, time, address and device of each play for up to a year. It does not store what was watched.
+- Names are matched by address. Someone who only browsed, or whose address changed since they last played something, shows as no match.
