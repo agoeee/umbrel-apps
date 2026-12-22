@@ -1,0 +1,20 @@
+services:
+  app_proxy:
+    environment:
+      APP_HOST: homelab-netreport_web_1
+      APP_PORT: 8080
+
+  web:
+    # Official Python image (Alpine), pinned to a version and its multi-arch digest (amd64 + arm64).
+    # The app is a single standard-library Python file; hooks/pre-start copies it to data/app.
+    image: python:3.12.8-alpine3.21@sha256:ba13ef990f6e5d13014e9e8d04c02a8fdb0fe53d6dccf6e19147f316e6cc3a84
+    restart: on-failure
+    user: "1000:1000"
+    stop_grace_period: 5s
+    command: ["python", "-u", "/data/app/netreport.py"]
+    environment:
+      DATA_DIR: /data/state
+      PORT: "8080"
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ${APP_DATA_DIR}/data:/data

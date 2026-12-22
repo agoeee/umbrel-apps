@@ -1,0 +1,855 @@
+"""Network Report for OPNsense - a plain-English, read-only report for a home network.
+
+Runs inside an Umbrel app. Python standard library only.
+It reads (never changes) OPNsense through its API with a read-only key, keeps a
+30-day history in SQLite under /data, and serves one report page on port 8080.
+"""
+
+import hashlib
+import html
+import http.client
+import ipaddress
+import json
+import os
+import socket
+import sqlite3
+import ssl
+import threading
+import time
+import traceback
+import urllib.parse
+from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+DATA_DIR = os.environ.get("DATA_DIR", "/data")
+DB_PATH = os.path.join(DATA_DIR, "netreport.sqlite")
+CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+LISTEN_PORT = int(os.environ.get("PORT", "8080"))
+POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
+KEEP_DAYS = 31
+
+DEFAULT_CONFIG = {
+    "url": "https://192.168.1.1",
+    "key": "",
+    "secret": "",
+    "fingerprint": "",
+    "wan_if": "em0",
+    "lan_if": "igc0",
+    "plex_ip": "",
+    "plex_port_outside": "32400",
+    "plex_port_inside": "32400",
+}
+
+# Plain-English names for the ports that scanners and malware look for.
+PORTS = {
+    21: ("FTP file sharing", "old file-transfer service, often scanned for weak passwords"),
+    22: ("SSH remote login", "attackers try common passwords to take over servers"),
+    23: ("Telnet", "old remote login, a favorite of botnets that hijack cameras and routers"),
+    25: ("Email sending (SMTP)", "spammers look for servers that will relay their email"),
+    53: ("DNS", "name lookups; outsiders probe for servers they can abuse in attacks"),
+    80: ("Web (HTTP)", "looking for web servers or admin pages"),
+    81: ("Web (alt)", "often camera and router admin pages"),
+    110: ("Email (POP3)", "old mail service"),
+    123: ("Time (NTP)", "probed for servers that can be abused in attacks"),
+    135: ("Windows RPC", "Windows service, a common worm target"),
+    137: ("Windows NetBIOS", "Windows file sharing, should never face the internet"),
+    139: ("Windows NetBIOS", "Windows file sharing, should never face the internet"),
+    143: ("Email (IMAP)", "mail service"),
+    443: ("Secure web (HTTPS)", "looking for web servers or VPN logins"),
+    445: ("Windows file sharing (SMB)", "the port ransomware like WannaCry spread through"),
+    1433: ("Microsoft SQL database", "attackers hunting for exposed databases"),
+    1723: ("PPTP VPN", "old VPN type with known weaknesses"),
+    1900: ("UPnP", "device discovery, abused to reconfigure routers"),
+    2323: ("Telnet (alt)", "botnets hijacking cameras and routers"),
+    3306: ("MySQL database", "attackers hunting for exposed databases"),
+    3389: ("Windows Remote Desktop", "attackers look for PCs they can log in to remotely"),
+    5060: ("Internet phone (SIP)", "used to make fraudulent phone calls"),
+    5432: ("PostgreSQL database", "attackers hunting for exposed databases"),
+    5555: ("Android debugging (ADB)", "used to take over Android TV boxes and phones"),
+    5900: ("VNC remote screen", "remote desktop access"),
+    6379: ("Redis database", "attackers hunting for exposed databases"),
+    7547: ("ISP router management (TR-069)", "botnets attacking home routers"),
+    8000: ("Web (alt)", "admin pages and cameras"),
+    8080: ("Web proxy / admin (alt)", "admin pages, cameras and proxies"),
+    8443: ("Secure web (alt)", "admin pages and VPN logins"),
+    8888: ("Web (alt)", "admin pages"),
+    9200: ("Elasticsearch", "attackers hunting for exposed databases"),
+    27017: ("MongoDB database", "attackers hunting for exposed databases"),
+    32400: ("Plex (standard port)", "people scanning for Plex servers"),
+}
+
+# Outbound ports that a normal home device rarely needs. Seeing one is "worth a look".
+RISKY_OUTBOUND = {
+    23: "Telnet (unencrypted remote login)",
+    25: "sending email directly, which is common for spam-sending malware",
+    135: "Windows RPC to the internet",
+    139: "Windows file sharing to the internet",
+    445: "Windows file sharing to the internet",
+    1080: "a SOCKS proxy",
+    1433: "a remote SQL database",
+    3389: "Windows Remote Desktop to the internet",
+    4444: "a port often used by hacking tools",
+    5900: "VNC remote screen to the internet",
+    6667: "IRC chat, which old botnets use for control",
+    9050: "the Tor network",
+    9001: "the Tor network",
+}
+DNS_PORTS = {53: "plain DNS", 853: "encrypted DNS (DoT)"}
+
+LOCK = threading.Lock()
+STATUS = {"last_run": 0, "last_ok": 0, "errors": {}, "running": False}
+
+
+# ---------------------------------------------------------------- config / db
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    try:
+        with open(CONFIG_PATH) as f:
+            cfg.update(json.load(f))
+    except FileNotFoundError:
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cfg, f, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, CONFIG_PATH)
+
+
+def db():
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS fw (digest TEXT PRIMARY KEY, ts INT, kind TEXT, src TEXT, dst TEXT,
+    sport INT, dport INT, proto TEXT, label TEXT);
+CREATE INDEX IF NOT EXISTS fw_kind_ts ON fw(kind, ts);
+CREATE TABLE IF NOT EXISTS dns_blocked (hour INT, client TEXT, domain TEXT, list TEXT, count INT,
+    PRIMARY KEY (hour, client, domain));
+CREATE TABLE IF NOT EXISTS dns_daily (day INT, client TEXT, domain TEXT, count INT,
+    PRIMARY KEY (day, client, domain));
+CREATE TABLE IF NOT EXISTS dns_client (hour INT, client TEXT, total INT, blocked INT,
+    PRIMARY KEY (hour, client));
+CREATE TABLE IF NOT EXISTS flows (hour INT, src TEXT, dst TEXT, bytes INT, PRIMARY KEY (hour, src, dst));
+CREATE TABLE IF NOT EXISTS devices (mac TEXT PRIMARY KEY, ip TEXT, name TEXT, vendor TEXT,
+    reserved INT, first_seen INT, last_seen INT);
+CREATE TABLE IF NOT EXISTS rdns (ip TEXT PRIMARY KEY, name TEXT, ts INT);
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+"""
+
+
+def init_db():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with db() as conn:
+        conn.executescript(SCHEMA)
+
+
+def meta_get(conn, k, default=None):
+    row = conn.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
+    return row["v"] if row else default
+
+
+def meta_set(conn, k, v):
+    conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)", (k, str(v)))
+
+
+# ---------------------------------------------------------------- OPNsense API
+
+class ApiError(Exception):
+    pass
+
+
+def cert_fingerprint(url):
+    """SHA-256 of the certificate OPNsense presents (trust on first use)."""
+    u = urllib.parse.urlparse(url)
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    with socket.create_connection((u.hostname, u.port or 443), timeout=10) as raw:
+        with ctx.wrap_socket(raw, server_hostname=u.hostname) as s:
+            der = s.getpeercert(binary_form=True)
+    return hashlib.sha256(der).hexdigest()
+
+
+def api_get(cfg, path, timeout=60):
+    """GET an OPNsense API path. The certificate must match the pinned fingerprint."""
+    u = urllib.parse.urlparse(cfg["url"])
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE  # self-signed; we pin the fingerprint instead
+    conn = http.client.HTTPSConnection(u.hostname, u.port or 443, context=ctx, timeout=timeout)
+    try:
+        conn.connect()
+        der = conn.sock.getpeercert(binary_form=True)
+        if cfg.get("fingerprint") and hashlib.sha256(der).hexdigest() != cfg["fingerprint"]:
+            raise ApiError("OPNsense's certificate changed. If you replaced it, re-run setup.")
+        token = b64encode(f'{cfg["key"]}:{cfg["secret"]}'.encode()).decode()
+        conn.request("GET", path, headers={"Authorization": "Basic " + token, "Accept": "application/json"})
+        resp = conn.getresponse()
+        body = resp.read()
+        if resp.status in (401, 403):
+            raise ApiError(f"permission denied ({resp.status})")
+        if resp.status != 200:
+            raise ApiError(f"HTTP {resp.status}")
+        data = json.loads(body or b"null")
+        if isinstance(data, dict) and data.get("errorMessage"):
+            raise ApiError(data["errorMessage"])
+        return data
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- helpers
+
+def is_public(ip):
+    try:
+        a = ipaddress.ip_address(ip)
+        return a.is_global
+    except ValueError:
+        return False
+
+
+def to_int(v, default=0):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def hour_of(ts):
+    return int(ts) // 3600 * 3600
+
+
+def day_of(ts, offset):
+    return (int(ts) + offset) // 86400 * 86400 - offset
+
+
+# ---------------------------------------------------------------- collector
+
+def optional_api(cfg, path, label):
+    """For data the report can do without. A read-only user usually is not allowed these; that is fine."""
+    try:
+        return api_get(cfg, path)
+    except ApiError as e:
+        if "permission denied" not in str(e):
+            STATUS["errors"][label] = str(e)
+        return None
+
+
+def collect_devices(cfg, conn, now):
+    rows = {}
+    hosts = optional_api(cfg, "/api/dnsmasq/settings/search_host?rowCount=1000", "Device names (DHCP reservations)")
+    for h in (hosts or {}).get("rows", []):
+        mac = (h.get("hwaddr") or "").lower()
+        if mac:
+            rows[mac] = {"ip": h.get("ip", ""), "name": h.get("host") or h.get("descr") or "", "vendor": "", "reserved": 1}
+    leases = optional_api(cfg, "/api/dnsmasq/leases/search?rowCount=1000", "Devices (DHCP leases)")
+    if leases is not None:
+        leases = leases.get("rows", [])
+        for l in leases:
+            mac = (l.get("hwaddr") or "").lower()
+            if not mac:
+                continue
+            r = rows.setdefault(mac, {"ip": "", "name": "", "vendor": "", "reserved": 0})
+            r["ip"] = l.get("address") or r["ip"]
+            r["name"] = r["name"] or l.get("hostname") or ""
+            r["vendor"] = l.get("mac_info") or r["vendor"]
+    try:
+        for a in api_get(cfg, "/api/diagnostics/interface/get_arp") or []:
+            if a.get("intf") != cfg["lan_if"]:
+                continue
+            mac = (a.get("mac") or "").lower()
+            r = rows.setdefault(mac, {"ip": "", "name": "", "vendor": "", "reserved": 0})
+            r["ip"] = a.get("ip") or r["ip"]
+            r["vendor"] = r["vendor"] or a.get("manufacturer") or ""
+            r["name"] = r["name"] or (a.get("hostname") or "").split(".")[0]
+    except ApiError as e:
+        STATUS["errors"]["Devices (needs: Diagnostics: ARP Table)"] = str(e)
+
+    # Names for devices the API did not name: ask the firewall's DNS (e.g. 192.168.1.20 -> nas.internal).
+    def ptr(ip):
+        try:
+            return socket.gethostbyaddr(ip)[0].split(".")[0]
+        except (OSError, UnicodeError):
+            return ""
+
+    unnamed = [r for r in rows.values() if r["ip"] and not r["name"]]
+    if unnamed:
+        socket.setdefaulttimeout(3)
+        with ThreadPoolExecutor(8) as pool:
+            for r, name in zip(unnamed, pool.map(ptr, [r["ip"] for r in unnamed])):
+                if name and name != r["ip"]:
+                    r["name"] = name
+    for mac, r in rows.items():
+        conn.execute(
+            """INSERT INTO devices(mac, ip, name, vendor, reserved, first_seen, last_seen) VALUES (?,?,?,?,?,?,?)
+               ON CONFLICT(mac) DO UPDATE SET ip=excluded.ip,
+                 name=CASE WHEN excluded.name<>'' THEN excluded.name ELSE devices.name END,
+                 vendor=CASE WHEN excluded.vendor<>'' THEN excluded.vendor ELSE devices.vendor END,
+                 reserved=excluded.reserved, last_seen=excluded.last_seen""",
+            (mac, r["ip"], r["name"], r["vendor"], r["reserved"], now, now))
+
+
+def classify_fw(cfg, r):
+    """Decide whether a firewall log line is worth keeping, and as what."""
+    iface, action, direction = r.get("interface"), r.get("action"), r.get("dir")
+    src, dst = r.get("src", ""), r.get("dst", "")
+    dport = to_int(r.get("dstport"))
+    if iface == cfg["wan_if"] and direction == "in":
+        if action == "block":
+            return "wan_block"
+        if action == "pass":
+            to_plex = dst == cfg["plex_ip"] or str(dport) == str(cfg["plex_port_outside"]) \
+                or "plex" in (r.get("label") or "").lower()
+            return "plex" if to_plex else "wan_pass"
+    if iface == cfg["lan_if"] and direction == "in" and action == "pass" and is_public(dst):
+        if dport in DNS_PORTS and src != cfg.get("firewall_ip"):
+            return "dns_bypass"
+        if dport in RISKY_OUTBOUND:
+            return "lan_risky"
+    return None
+
+
+def collect_firewall(cfg, conn):
+    try:
+        log = api_get(cfg, "/api/diagnostics/firewall/log?limit=5000") or []
+    except ApiError as e:
+        STATUS["errors"]["Firewall log (needs: Diagnostics: Logs: Firewall: Live View)"] = str(e)
+        return
+    offset = None
+    for r in log:
+        kind = classify_fw(cfg, r)
+        stamp = r.get("__timestamp__")
+        if not stamp:
+            continue
+        try:
+            dt = datetime.fromisoformat(stamp)
+        except ValueError:
+            continue
+        if offset is None and dt.utcoffset() is not None:
+            offset = int(dt.utcoffset().total_seconds())
+        if not kind:
+            continue
+        conn.execute(
+            "INSERT OR IGNORE INTO fw(digest, ts, kind, src, dst, sport, dport, proto, label) VALUES (?,?,?,?,?,?,?,?,?)",
+            (r.get("__digest__") or hashlib.sha1(json.dumps(r, sort_keys=True).encode()).hexdigest(),
+             int(dt.timestamp()), kind, r.get("src", ""), r.get("dst", ""), to_int(r.get("srcport")),
+             to_int(r.get("dstport")), (r.get("protoname") or "").upper(), r.get("label") or ""))
+    if offset is not None:
+        meta_set(conn, "utc_offset", offset)
+
+
+def collect_dns(cfg, conn):
+    try:
+        data = api_get(cfg, "/api/unbound/overview/search_queries?rowCount=5000")
+    except ApiError as e:
+        STATUS["errors"]["DNS lookups (needs: Status: DNS Overview)"] = str(e)
+        return
+    offset = to_int(meta_get(conn, "utc_offset", 0))
+    last = to_int(meta_get(conn, "dns_last_time", 0))
+    newest = last
+    for r in data.get("rows", []):
+        t = to_int(r.get("time"))
+        if t <= last:
+            continue
+        newest = max(newest, t)
+        client = r.get("client") or "?"
+        domain = (r.get("domain") or "").rstrip(".").lower()
+        if client in ("localhost", "127.0.0.1", "::1") or not domain:
+            continue
+        blocked = 1 if r.get("action") == "Block" else 0
+        h = hour_of(t)
+        conn.execute("""INSERT INTO dns_client(hour, client, total, blocked) VALUES (?,?,1,?)
+                        ON CONFLICT(hour, client) DO UPDATE SET total=total+1, blocked=blocked+excluded.blocked""",
+                     (h, client, blocked))
+        if blocked:
+            conn.execute("""INSERT INTO dns_blocked(hour, client, domain, list, count) VALUES (?,?,?,?,1)
+                            ON CONFLICT(hour, client, domain) DO UPDATE SET count=count+1""",
+                         (h, client, domain, r.get("blocklist") or ""))
+        elif not (domain.endswith(".arpa") or domain.endswith(".internal") or domain.endswith(".local")):
+            conn.execute("""INSERT INTO dns_daily(day, client, domain, count) VALUES (?,?,?,1)
+                            ON CONFLICT(day, client, domain) DO UPDATE SET count=count+1""",
+                         (day_of(t, offset), client, domain))
+    meta_set(conn, "dns_last_time", newest)
+
+
+def collect_flows(cfg, conn, now):
+    """Once per hour, store the previous hour's traffic per (home device, internet address)."""
+    done = to_int(meta_get(conn, "flows_done_hour", 0))
+    target = hour_of(now) - 3600
+    if done >= target:
+        return
+    start = max(target - 3 * 3600, done + 3600) if done else target
+    for h in range(start, target + 1, 3600):
+        try:
+            rows = api_get(cfg, f"/api/diagnostics/networkinsight/top/FlowSourceAddrDetails/{h}/{h + 3600}/src_addr,dst_addr/octets//500/")
+        except ApiError as e:
+            STATUS["errors"]["Traffic totals (needs: Diagnostics: Network Insight)"] = str(e)
+            return
+        for r in rows or []:
+            src, dst = r.get("src_addr") or "", r.get("dst_addr") or ""
+            if not src or not dst or is_public(src) or not is_public(dst):
+                continue  # keep home -> internet; the reverse rows mirror these
+            conn.execute("INSERT OR REPLACE INTO flows(hour, src, dst, bytes) VALUES (?,?,?,?)",
+                         (h, src, dst, to_int(r.get("total"))))
+        meta_set(conn, "flows_done_hour", h)
+
+
+def lookup_names(conn, now):
+    """Reverse-DNS a few of the most relevant internet addresses so people see names, not numbers."""
+    since = now - 7 * 86400
+    ips = [r[0] for r in conn.execute(
+        """SELECT ip FROM (
+             SELECT src AS ip, COUNT(*) n FROM fw WHERE kind IN ('plex','wan_pass') AND ts>? GROUP BY src
+             UNION ALL SELECT src, COUNT(*) FROM fw WHERE kind='wan_block' AND ts>? GROUP BY src
+             UNION ALL SELECT dst, SUM(bytes)/1000000 FROM flows WHERE hour>? GROUP BY dst
+             UNION ALL SELECT dst, COUNT(*) FROM fw WHERE kind IN ('dns_bypass','lan_risky') AND ts>? GROUP BY dst)
+           WHERE ip NOT IN (SELECT ip FROM rdns WHERE ts>?)
+           GROUP BY ip ORDER BY MAX(n) DESC LIMIT 60""", (since, since, since, since, now - 7 * 86400))]
+
+    def one(ip):
+        try:
+            return ip, socket.gethostbyaddr(ip)[0]
+        except (OSError, UnicodeError):
+            return ip, ""
+
+    socket.setdefaulttimeout(3)
+    with ThreadPoolExecutor(8) as pool:
+        for ip, name in pool.map(one, ips):
+            conn.execute("INSERT OR REPLACE INTO rdns(ip, name, ts) VALUES (?,?,?)", (ip, name, now))
+
+
+def prune(conn, now):
+    cut = now - KEEP_DAYS * 86400
+    conn.execute("DELETE FROM fw WHERE ts<?", (cut,))
+    for t, col in (("dns_blocked", "hour"), ("dns_daily", "day"), ("dns_client", "hour"), ("flows", "hour")):
+        conn.execute(f"DELETE FROM {t} WHERE {col}<?", (cut,))
+    conn.execute("DELETE FROM rdns WHERE ts<?", (cut,))
+
+
+def collect_once():
+    cfg = load_config()
+    if not cfg["key"]:
+        return
+    with LOCK:
+        STATUS["running"] = True
+        STATUS["errors"] = {}
+        now = int(time.time())
+        try:
+            u = urllib.parse.urlparse(cfg["url"])
+            cfg["firewall_ip"] = socket.gethostbyname(u.hostname)
+        except OSError:
+            cfg["firewall_ip"] = ""
+        try:
+            with db() as conn:
+                collect_firewall(cfg, conn)
+                collect_dns(cfg, conn)
+                if now - to_int(meta_get(conn, "devices_at", 0)) > 600:
+                    collect_devices(cfg, conn, now)
+                    meta_set(conn, "devices_at", now)
+                collect_flows(cfg, conn, now)
+                if now - to_int(meta_get(conn, "rdns_at", 0)) > 900:
+                    lookup_names(conn, now)
+                    meta_set(conn, "rdns_at", now)
+                if now - to_int(meta_get(conn, "pruned_at", 0)) > 86400:
+                    prune(conn, now)
+                    meta_set(conn, "pruned_at", now)
+            if not STATUS["errors"]:
+                STATUS["last_ok"] = now
+        except ApiError as e:
+            STATUS["errors"]["OPNsense"] = str(e)
+        except Exception as e:  # keep the collector alive, show the problem on the page
+            STATUS["errors"]["Collector"] = f"{type(e).__name__}: {e}"
+            traceback.print_exc()
+        finally:
+            STATUS["last_run"] = now
+            STATUS["running"] = False
+
+
+def collector_loop():
+    while True:
+        collect_once()
+        time.sleep(POLL_SECONDS)
+
+
+# ---------------------------------------------------------------- report data
+
+PERIODS = {"24h": (86400, "the last 24 hours"), "7d": (7 * 86400, "the last 7 days"), "30d": (30 * 86400, "the last 30 days")}
+
+
+def build_report(period):
+    cfg = load_config()
+    secs, label = PERIODS.get(period, PERIODS["24h"])
+    now = int(time.time())
+    since = now - secs
+    with db() as conn:
+        offset = to_int(meta_get(conn, "utc_offset", 0))
+        names = {}
+        for d in conn.execute("SELECT ip, name, vendor, reserved, first_seen FROM devices ORDER BY last_seen"):
+            if d["ip"]:
+                names[d["ip"]] = d
+        rdns = {r["ip"]: r["name"] for r in conn.execute("SELECT ip, name FROM rdns")}
+        q = lambda sql, *a: conn.execute(sql, a).fetchall()
+
+        wan_total = q("SELECT COUNT(*) n, COUNT(DISTINCT src) s FROM fw WHERE kind='wan_block' AND ts>?", since)[0]
+        top_ports = q("""SELECT dport, GROUP_CONCAT(DISTINCT proto) proto, COUNT(*) n, COUNT(DISTINCT src) s FROM fw
+                         WHERE kind='wan_block' AND ts>? GROUP BY dport ORDER BY n DESC LIMIT 10""", since)
+        top_sources = q("""SELECT src, COUNT(*) n, COUNT(DISTINCT dport) p, MIN(ts) first, MAX(ts) last FROM fw
+                           WHERE kind='wan_block' AND ts>? GROUP BY src ORDER BY n DESC LIMIT 10""", since)
+        bucket = 3600 if secs <= 86400 else 86400
+        timeline = q(f"""SELECT ((ts + {offset}) / {bucket}) * {bucket} - {offset} b, COUNT(*) n FROM fw
+                         WHERE kind='wan_block' AND ts>? GROUP BY b ORDER BY b""", since)
+
+        plex_visitors = q("""SELECT src, COUNT(*) n, MIN(ts) first, MAX(ts) last FROM fw WHERE kind='plex' AND ts>?
+                             GROUP BY src ORDER BY last DESC""", since)
+        plex_bytes = {r["dst"]: r["b"] for r in q(
+            "SELECT dst, SUM(bytes) b FROM flows WHERE src=? AND hour>=? GROUP BY dst", cfg["plex_ip"], hour_of(since))}
+        other_in = q("""SELECT src, dst, dport, proto, label, COUNT(*) n, MAX(ts) last FROM fw WHERE kind='wan_pass' AND ts>?
+                        GROUP BY src, dst, dport ORDER BY n DESC LIMIT 20""", since)
+
+        dns_tot = q("SELECT COALESCE(SUM(total),0) t, COALESCE(SUM(blocked),0) b FROM dns_client WHERE hour>=?", hour_of(since))[0]
+        top_blocked = q("""SELECT domain, SUM(count) n, COUNT(DISTINCT client) c FROM dns_blocked WHERE hour>=?
+                           GROUP BY domain ORDER BY n DESC LIMIT 12""", hour_of(since))
+        blocked_by_dev = q("""SELECT client, SUM(blocked) b, SUM(total) t FROM dns_client WHERE hour>=?
+                              GROUP BY client HAVING b>0 ORDER BY b DESC LIMIT 12""", hour_of(since))
+        dev_top_blocked = {}
+        for r in q("""SELECT client, domain, SUM(count) n FROM dns_blocked WHERE hour>=? GROUP BY client, domain
+                      ORDER BY n DESC""", hour_of(since)):
+            dev_top_blocked.setdefault(r["client"], [])
+            if len(dev_top_blocked[r["client"]]) < 3:
+                dev_top_blocked[r["client"]].append(r["domain"])
+
+        out_by_dev = q("""SELECT src, SUM(bytes) b, COUNT(DISTINCT dst) d FROM flows WHERE hour>=?
+                          GROUP BY src ORDER BY b DESC LIMIT 15""", hour_of(since))
+        out_dest = {}
+        for r in q("SELECT src, dst, SUM(bytes) b FROM flows WHERE hour>=? GROUP BY src, dst ORDER BY b DESC", hour_of(since)):
+            out_dest.setdefault(r["src"], [])
+            if len(out_dest[r["src"]]) < 3:
+                out_dest[r["src"]].append((r["dst"], r["b"]))
+        top_domains = {}
+        for r in q("""SELECT client, domain, SUM(count) n FROM dns_daily WHERE day>=? GROUP BY client, domain
+                      ORDER BY n DESC""", day_of(since, offset)):
+            top_domains.setdefault(r["client"], [])
+            if len(top_domains[r["client"]]) < 3:
+                top_domains[r["client"]].append(r["domain"])
+
+        bypass = q("""SELECT src, dst, dport, COUNT(*) n, MAX(ts) last FROM fw WHERE kind='dns_bypass' AND ts>?
+                      GROUP BY src, dst, dport ORDER BY n DESC LIMIT 15""", since)
+        risky = q("""SELECT src, dst, dport, COUNT(*) n, MAX(ts) last FROM fw WHERE kind='lan_risky' AND ts>?
+                     GROUP BY src, dst, dport ORDER BY n DESC LIMIT 15""", since)
+        new_devs = q("""SELECT * FROM devices WHERE first_seen>? AND reserved=0 ORDER BY first_seen DESC""",
+                     max(since, to_int(meta_get(conn, "first_run", now)) + 3600))
+        first_run = to_int(meta_get(conn, "first_run", now))
+
+    return dict(cfg=cfg, period=period, label=label, secs=secs, now=now, offset=offset, names=names, rdns=rdns,
+                wan_total=wan_total, top_ports=top_ports, top_sources=top_sources, timeline=timeline, bucket=bucket,
+                plex_visitors=plex_visitors, plex_bytes=plex_bytes, other_in=other_in, dns_tot=dns_tot,
+                top_blocked=top_blocked, blocked_by_dev=blocked_by_dev, dev_top_blocked=dev_top_blocked,
+                out_by_dev=out_by_dev, out_dest=out_dest, top_domains=top_domains, bypass=bypass, risky=risky,
+                new_devs=new_devs, first_run=first_run)
+
+
+# ---------------------------------------------------------------- HTML
+
+E = html.escape
+
+
+def fmt_bytes(n):
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1000 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit in ("B", "KB") else f"{n:.1f} {unit}"
+        n /= 1000
+
+
+def fmt_time(ts, offset, with_date=True):
+    dt = datetime.fromtimestamp(int(ts), timezone(timedelta(seconds=offset)))
+    s = dt.strftime("%b %d, %I:%M %p" if with_date else "%I:%M %p")
+    return s.replace(" 0", " ")
+
+
+def ago(ts, now):
+    d = now - int(ts)
+    if d < 90:
+        return "just now"
+    if d < 5400:
+        return f"{d // 60} min ago"
+    if d < 129600:
+        return f"{round(d / 3600)} hours ago"
+    return f"{round(d / 86400)} days ago"
+
+
+def dev_name(r, ip):
+    d = r["names"].get(ip)
+    if d and d["name"]:
+        return f'<b>{E(d["name"])}</b> <span class="muted">{E(ip)}</span>'
+    if d and d["vendor"]:
+        return f'<b>{E(d["vendor"])} device</b> <span class="muted">{E(ip)}</span>'
+    return f"<b>{E(ip)}</b>"
+
+
+def net_name(r, ip):
+    n = r["rdns"].get(ip)
+    return f'{E(ip)}<br><span class="muted">{E(n)}</span>' if n else f'{E(ip)}<br><span class="muted">no name</span>'
+
+
+def port_desc(port, proto=""):
+    p = PORTS.get(int(port or 0))
+    if p:
+        return f"<b>{E(p[0])}</b> <span class='muted'>port {port}</span><br><span class='muted'>{E(p[1])}</span>"
+    return f"<b>Port {E(str(port))}</b> {E(proto)}<br><span class='muted'>not a well-known service; usually random scanning</span>"
+
+
+def table(headers, rows, empty):
+    if not rows:
+        return f'<p class="empty">{empty}</p>'
+    th = "".join(f"<th>{h}</th>" for h in headers)
+    trs = "".join("<tr>" + "".join(f"<td>{c}</td>" for c in row) + "</tr>" for row in rows)
+    return f"<table><thead><tr>{th}</tr></thead><tbody>{trs}</tbody></table>"
+
+
+CSS = """
+:root{--bg:#f6f7f9;--card:#fff;--ink:#1c2430;--muted:#6b7684;--line:#e5e8ec;--accent:#2f6fde;--warn:#b55d00;--ok:#1f8a4c;--bar:#c9d8f5}
+@media (prefers-color-scheme:dark){:root{--bg:#11151b;--card:#1a2029;--ink:#e6e9ee;--muted:#93a0b0;--line:#2a323d;--accent:#6c9cff;--warn:#f0a34a;--ok:#4cc47f;--bar:#2c4370}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{max-width:1000px;margin:0 auto;padding:24px 16px 60px}h1{font-size:24px;margin:0}h2{font-size:19px;margin:0 0 4px}
+.sub{color:var(--muted);margin:2px 0 0}.top{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap;margin-bottom:18px}
+nav a{padding:6px 12px;border:1px solid var(--line);border-radius:8px;color:var(--ink);text-decoration:none;margin-left:4px;background:var(--card)}
+nav a.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px;margin:14px 0;overflow-x:auto}
+h3{font-size:15px;margin:16px 0 4px}
+.why{color:var(--muted);margin:0 0 12px}.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+.tile{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}.tile .n{font-size:28px;font-weight:700}
+.tile .t{color:var(--muted)}table{width:100%;border-collapse:collapse;font-size:14px}th{text-align:left;color:var(--muted);font-weight:600;border-bottom:1px solid var(--line);padding:6px 8px}
+td{border-bottom:1px solid var(--line);padding:8px;vertical-align:top}td.num,th.num{text-align:right;white-space:nowrap}
+.muted{color:var(--muted);font-size:13px}.empty{color:var(--muted);font-style:italic}
+.flag{border-left:4px solid var(--warn);padding:8px 12px;margin:8px 0;background:color-mix(in srgb,var(--warn) 8%,transparent);border-radius:6px}
+.okmsg{border-left:4px solid var(--ok);padding:8px 12px;margin:8px 0;background:color-mix(in srgb,var(--ok) 8%,transparent);border-radius:6px}
+.bars{display:flex;align-items:flex-end;gap:2px;height:80px;margin:10px 0 2px}.bars div{flex:1;background:var(--bar);border-radius:2px 2px 0 0;min-height:1px}
+.axis{display:flex;justify-content:space-between;color:var(--muted);font-size:12px}
+.err{border:1px solid var(--warn);color:var(--warn);border-radius:8px;padding:10px 14px;margin:12px 0}
+form label{display:block;margin:12px 0 4px;font-weight:600}input{width:100%;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink);font:inherit}
+button{margin-top:16px;padding:8px 18px;border:0;border-radius:8px;background:var(--accent);color:#fff;font:inherit;cursor:pointer}
+footer{color:var(--muted);font-size:13px;margin-top:24px}footer a{color:var(--muted)}
+"""
+
+
+def page(title, body):
+    return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{E(title)}</title><style>{CSS}</style></head><body><main>{body}</main></body></html>"""
+
+
+def render_report(r):
+    cfg, now, off = r["cfg"], r["now"], r["offset"]
+    nav = "".join(f'<a href="?period={k}" class="{"on" if k == r["period"] else ""}">{k}</a>' for k in PERIODS)
+    out = [f'<div class="top"><div><h1>Network Report</h1><p class="sub">What happened on your home network in {r["label"]}.</p></div><nav>{nav}</nav></div>']
+
+    if STATUS["errors"]:
+        items = "".join(f"<li><b>{E(k)}:</b> {E(v)}</li>" for k, v in STATUS["errors"].items())
+        out.append(f'<div class="err">Some information could not be read from OPNsense. Sections that use it may be empty.<ul>{items}</ul>'
+                   f'"Permission denied" means the report user in OPNsense needs that permission added. <a href="/setup">Settings</a></div>')
+    if now - r["first_run"] < r["secs"]:
+        out.append(f'<p class="muted">Collecting since {fmt_time(r["first_run"], off)}. Totals cover only that time.</p>')
+
+    # summary tiles
+    wt, dt = r["wan_total"], r["dns_tot"]
+    flags = len(r["bypass"]) + len(r["risky"]) + len(r["other_in"]) + len(r["new_devs"])
+    out.append('<div class="tiles">'
+               f'<div class="tile"><div class="n">{wt["n"]:,}</div><div class="t">attempts from the internet blocked, from {wt["s"]:,} addresses</div></div>'
+               f'<div class="tile"><div class="n">{dt["b"]:,}</div><div class="t">ad &amp; tracker lookups blocked, out of {dt["t"]:,} lookups</div></div>'
+               f'<div class="tile"><div class="n">{len(r["plex_visitors"])}</div><div class="t">internet addresses connected to Plex</div></div>'
+               f'<div class="tile"><div class="n" style="color:{"var(--warn)" if flags else "var(--ok)"}">{flags}</div><div class="t">things worth a look</div></div>'
+               '</div>')
+
+    # worth a look
+    items = []
+    for x in r["other_in"]:
+        items.append(f'<div class="flag"><b>Something other than Plex was let in from the internet:</b> {E(x["src"])} → {E(x["dst"])} port {x["dport"]} '
+                     f'({x["n"]} times, last {ago(x["last"], now)}). Rule: {E(x["label"] or "unknown")}. If you did not set up a port forward for this, look at it in OPNsense.</div>')
+    for x in r["risky"]:
+        items.append(f'<div class="flag">{dev_name(r, x["src"])} connected to {E(x["dst"])} on port {x["dport"]}: {E(RISKY_OUTBOUND.get(x["dport"], ""))}. '
+                     f'{x["n"]} times, last {ago(x["last"], now)}. Unusual for a home device; worth checking what it is doing.</div>')
+    for x in r["bypass"]:
+        items.append(f'<div class="flag">{dev_name(r, x["src"])} looks up names using {E(x["dst"])} ({E(DNS_PORTS.get(x["dport"], ""))}) instead of your firewall. '
+                     f'Its lookups skip your ad blocking. {x["n"]} times, last {ago(x["last"], now)}. Common for some TVs and streaming boxes.</div>')
+    for d in r["new_devs"]:
+        items.append(f'<div class="flag">New device joined: <b>{E(d["name"] or d["vendor"] or "unknown")}</b> {E(d["ip"])} '
+                     f'<span class="muted">({E(d["mac"])}, first seen {fmt_time(d["first_seen"], off)})</span>. If you do not recognize it, check your Wi-Fi password.</div>')
+    if not items:
+        items.append('<div class="okmsg">Nothing unusual found: no unexpected incoming connections, no risky outgoing connections, and no new devices.</div>')
+    out.append('<section class="card"><h2>Worth a look</h2><p class="why">Things that are not necessarily bad, but are unusual for a home network.</p>' + "".join(items) + "</section>")
+
+    # plex
+    rows = []
+    for v in r["plex_visitors"]:
+        rows.append([net_name(r, v["src"]), f'<span class="num">{v["n"]:,}</span>', fmt_time(v["first"], off),
+                     f'{fmt_time(v["last"], off)}<br><span class="muted">{ago(v["last"], now)}</span>',
+                     fmt_bytes(r["plex_bytes"].get(v["src"], 0)) if r["plex_bytes"].get(v["src"]) else '<span class="muted">-</span>'])
+    out.append('<section class="card"><h2>Plex remote access</h2>'
+               f'<p class="why">Every internet address that connected to Plex through your firewall (outside port {E(cfg["plex_port_outside"])}). '
+               'Each person streaming usually shows up as one or two addresses: their home internet, or their phone network. '
+               'If you see far more addresses than people you share with, check <b>Plex → Settings → Users</b>.</p>'
+               + table(["Address (provider name)", "Connections", "First seen", "Last seen", "Data exchanged"], rows,
+                       "No one connected to Plex from the internet in this period.")
+               + "</section>")
+
+    # blocked inbound
+    tl = r["timeline"]
+    bars = ""
+    if tl:
+        mx = max(x["n"] for x in tl)
+        bars = '<div class="bars">' + "".join(
+            f'<div title="{fmt_time(x["b"], off)}: {x["n"]:,}" style="height:{max(2, int(x["n"] * 100 / mx))}%"></div>' for x in tl) + "</div>"
+        bars += f'<div class="axis"><span>{fmt_time(tl[0]["b"], off)}</span><span>{"per hour" if r["bucket"] == 3600 else "per day"}</span><span>{fmt_time(tl[-1]["b"], off)}</span></div>'
+    ports = [[port_desc(p["dport"], p["proto"]), f'{p["n"]:,}', f'{p["s"]:,}'] for p in r["top_ports"]]
+    srcs = [[net_name(r, s["src"]), f'{s["n"]:,}', f'{s["p"]}', ago(s["last"], now)] for s in r["top_sources"]]
+    out.append('<section class="card"><h2>Blocked from the internet</h2>'
+               '<p class="why">Automated scanners knock on every address on the internet all day, looking for anything left open. '
+               'All of these were blocked. Nothing to do here; it shows the firewall doing its job.</p>' + bars
+               + '<h3>What they were looking for</h3>' + table(["Service", "Attempts", "Addresses"], ports, "Nothing blocked in this period.")
+               + '<h3>Who knocked the most</h3>' + table(["Address (provider name)", "Attempts", "Ports tried", "Last"], srcs, "Nothing blocked in this period.")
+               + "</section>")
+
+    # trackers
+    tb = [[f'<b>{E(x["domain"])}</b>', f'{x["n"]:,}', f'{x["c"]}'] for x in r["top_blocked"]]
+    bd = []
+    for x in r["blocked_by_dev"]:
+        pct = 100 * x["b"] / x["t"] if x["t"] else 0
+        bd.append([dev_name(r, x["client"]), f'{x["b"]:,}', f'{pct:.0f}%',
+                   '<span class="muted">' + E(", ".join(r["dev_top_blocked"].get(x["client"], []))) + "</span>"])
+    out.append('<section class="card"><h2>Ads &amp; trackers blocked</h2>'
+               '<p class="why">Devices that tried to reach advertising or tracking companies. The firewall answered "nothing there", so nothing was sent. '
+               'A device with a high share of blocked lookups (smart TVs often are) is mostly phoning home to advertisers.</p>'
+               '<h3>Most blocked</h3>' + table(["Tracker / ad domain", "Times blocked", "Devices"], tb, "Nothing blocked yet.")
+               + '<h3>By device</h3>' + table(["Device", "Blocked", "Share of its lookups", "Mostly"], bd, "Nothing blocked yet.")
+               + "</section>")
+
+    # outbound
+    ob = []
+    for x in r["out_by_dev"]:
+        dests = "<br>".join(f'{E(r["rdns"].get(ip) or ip)} <span class="muted">{fmt_bytes(b)}</span>' for ip, b in r["out_dest"].get(x["src"], []))
+        doms = E(", ".join(r["top_domains"].get(x["src"], [])))
+        ob.append([dev_name(r, x["src"]), fmt_bytes(x["b"]), f'{x["d"]:,}', dests, f'<span class="muted">{doms}</span>'])
+    out.append('<section class="card"><h2>What is leaving the house</h2>'
+               '<p class="why">Which devices used the internet the most (data sent and received), where that data went, and what they looked up most. '
+               'Look for a device that has no reason to be busy, like a camera or printer near the top.</p>'
+               + table(["Device", "Data", "Internet addresses", "Biggest destinations", "Most looked-up names"], ob,
+                       "No traffic totals yet. These fill in once an hour.")
+               + "</section>")
+
+    last = f'Updated {ago(STATUS["last_run"], now)}' if STATUS["last_run"] else "Waiting for first update"
+    out.append(f'<footer>{last}, refreshes every {POLL_SECONDS} seconds. Read-only: this app cannot change anything on your firewall. '
+               f'Keeps {KEEP_DAYS} days of history. <a href="/setup">Settings</a></footer>')
+    return page("Network Report", "".join(out))
+
+
+def render_setup(cfg, msg="", ok=False):
+    def field(k, label, typ="text", hint=""):
+        val = "" if typ == "password" else cfg.get(k, "")
+        ph = "(saved; leave blank to keep)" if typ == "password" and cfg.get(k) else ""
+        return f'<label for="{k}">{label}</label><input id="{k}" name="{k}" type="{typ}" value="{E(str(val))}" placeholder="{ph}" autocomplete="off">' \
+               + (f'<div class="muted">{hint}</div>' if hint else "")
+    fp = f'<p class="muted">Pinned OPNsense certificate fingerprint (SHA-256): {E(cfg["fingerprint"])}</p>' if cfg.get("fingerprint") else ""
+    note = f'<div class="{"okmsg" if ok else "err"}">{E(msg)}</div>' if msg else ""
+    body = f"""<h1>Network Report settings</h1>
+<p class="sub">Connect to OPNsense with a <b>read-only</b> API key. The key is kept only on this Umbrel.</p>{note}
+<form method="post" action="/setup" class="card">
+{field("url", "OPNsense address", hint="Usually https://192.168.1.1")}
+{field("key", "API key")}
+{field("secret", "API secret", "password")}
+{field("plex_ip", "Plex server address", hint="The Plex server's address on your network")}
+{field("plex_port_outside", "Plex outside port", hint="The port you set in Plex → Remote Access")}
+{field("wan_if", "WAN interface name", hint="For example em0. See Interfaces, Assignments in OPNsense")}
+{field("lan_if", "LAN interface name", hint="For example igc0. See Interfaces, Assignments in OPNsense")}
+<button type="submit">Save and test</button></form>{fp}<p><a href="/">Back to report</a></p>"""
+    return page("Network Report settings", body)
+
+
+# ---------------------------------------------------------------- web server
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "NetReport"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def send(self, code, body, ctype="text/html; charset=utf-8", extra=None):
+        data = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'self'")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(u.query)
+        cfg = load_config()
+        if u.path == "/health":
+            return self.send(200, "ok", "text/plain")
+        if u.path == "/setup" or (u.path == "/" and not cfg["key"]):
+            return self.send(200, render_setup(cfg))
+        if u.path == "/":
+            try:
+                return self.send(200, render_report(build_report(qs.get("period", ["24h"])[0])))
+            except Exception as e:
+                traceback.print_exc()
+                return self.send(500, page("Error", f"<h1>Something went wrong</h1><p>{E(str(e))}</p>"))
+        self.send(404, page("Not found", "<h1>Not found</h1>"))
+
+    def do_POST(self):
+        if urllib.parse.urlparse(self.path).path != "/setup":
+            return self.send(404, "")
+        length = min(int(self.headers.get("Content-Length") or 0), 10000)
+        form = {k: v[0].strip() for k, v in urllib.parse.parse_qs(self.rfile.read(length).decode()).items()}
+        cfg = load_config()
+        new = dict(cfg)
+        for k in ("url", "key", "plex_ip", "plex_port_outside", "wan_if", "lan_if"):
+            if form.get(k):
+                new[k] = form[k]
+        if form.get("secret"):
+            new["secret"] = form["secret"]
+        new["url"] = new["url"].rstrip("/")
+        if not new["url"].startswith("https://"):
+            return self.send(200, render_setup(new, "The OPNsense address must start with https://"))
+        try:
+            if new["url"] != cfg.get("url") or not cfg.get("fingerprint"):
+                new["fingerprint"] = cert_fingerprint(new["url"])
+            api_get(new, "/api/diagnostics/interface/get_arp", timeout=15)
+        except ApiError as e:
+            return self.send(200, render_setup(new, f"OPNsense answered, but: {e}. Check the key, secret and the user's permissions."))
+        except (OSError, ssl.SSLError) as e:
+            return self.send(200, render_setup(new, f"Could not reach OPNsense at {new['url']}: {e}"))
+        save_config(new)
+        with db() as conn:
+            if not meta_get(conn, "first_run"):
+                meta_set(conn, "first_run", int(time.time()))
+        threading.Thread(target=collect_once, daemon=True).start()
+        self.send(303, "", extra={"Location": "/"})
+
+
+def main():
+    init_db()
+    with db() as conn:
+        if load_config()["key"] and not meta_get(conn, "first_run"):
+            meta_set(conn, "first_run", int(time.time()))
+    threading.Thread(target=collector_loop, daemon=True).start()
+    print(f"Network Report listening on :{LISTEN_PORT}", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", LISTEN_PORT), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Copy the app code (shipped in hooks/, which Umbrel refreshes on every update)
+# into data/app, the folder the container mounts. Settings and history in data/ are untouched.
+set -euo pipefail
+
+APP_DATA_DIR="$(readlink -f "$(dirname "${BASH_SOURCE[0]}")/..")"
+
+mkdir -p "${APP_DATA_DIR}/data/app"
+cp "${APP_DATA_DIR}/hooks/netreport.py" "${APP_DATA_DIR}/data/app/netreport.py"
+chown -R 1000:1000 "${APP_DATA_DIR}/data"
