@@ -25,6 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import netinfo
 
+VERSION = "0.2.1"  # keep the same as version in umbrel-app.yml
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "netreport.sqlite")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
@@ -737,6 +738,7 @@ td{border-bottom:1px solid var(--line);padding:8px;vertical-align:top}td.num,th.
 .err{border:1px solid var(--warn);color:var(--warn);border-radius:8px;padding:10px 14px;margin:12px 0}
 form label{display:block;margin:12px 0 4px;font-weight:600}input{width:100%;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink);font:inherit}
 button{margin-top:16px;padding:8px 18px;border:0;border-radius:8px;background:var(--accent);color:#fff;font:inherit;cursor:pointer}
+.ver{font-size:13px;font-weight:500;color:var(--muted);border:1px solid var(--line);border-radius:6px;padding:2px 7px;vertical-align:middle}
 a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
 textarea{width:100%;min-height:140px;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink);font:14px/1.5 ui-monospace,Consolas,monospace}
 dl{display:grid;grid-template-columns:minmax(120px,max-content) 1fr;gap:6px 18px;margin:0}dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}
@@ -753,7 +755,7 @@ def page(title, body):
 def render_report(r):
     cfg, now, off = r["cfg"], r["now"], r["offset"]
     nav = "".join(f'<a href="?period={k}" class="{"on" if k == r["period"] else ""}">{k}</a>' for k in PERIODS)
-    out = [f'<div class="top"><div><h1>Network Report</h1><p class="sub">What happened on your home network in {r["label"]}.</p></div><nav>{nav}</nav></div>']
+    out = [f'<div class="top"><div><h1>Network Report <span class="ver">v{VERSION}</span></h1><p class="sub">What happened on your home network in {r["label"]}.</p></div><nav>{nav}</nav></div>']
 
     if STATUS["errors"]:
         items = "".join(f"<li><b>{E(k)}:</b> {E(v)}</li>" for k, v in STATUS["errors"].items())
@@ -761,6 +763,9 @@ def render_report(r):
                    f'"Permission denied" means the report user in OPNsense needs that permission added. <a href="/setup">Settings</a></div>')
     if now - r["first_run"] < r["secs"]:
         out.append(f'<p class="muted">Collecting since {fmt_time(r["first_run"], off)}. Totals cover only that time.</p>')
+
+    if not netinfo.GEO["month"]:
+        out.append(f'<div class="err">Owners and locations are not available yet. {geo_note(credit=False)}</div>')
 
     # summary tiles
     wt, dt = r["wan_total"], r["dns_tot"]
@@ -881,16 +886,17 @@ def render_report(r):
 NO_GEO = "No location information yet."
 
 
-def geo_note():
-    credit = 'Owner and location: <a href="https://db-ip.com" rel="noreferrer">IP Geolocation by DB-IP</a>'
+def geo_note(credit=True):
+    source = 'Owner and location: <a href="https://db-ip.com" rel="noreferrer">IP Geolocation by DB-IP</a>'
     g = netinfo.GEO
     if g["month"]:
-        s = f'{credit}, {E(g["month"])}. Looked up on this Umbrel; your addresses are not sent anywhere. Locations are estimates.'
+        s = f'{source}, {E(g["month"])}. Looked up on this Umbrel; your addresses are not sent anywhere. Locations are estimates.'
     elif g["busy"]:
         s = "Downloading the owner and location database (about 60 MB). This happens once a month."
     else:
         s = "No owner and location database yet."
-    return s + (f' Last download failed: {E(g["error"])}' if g["error"] else "")
+    s += f' Last download failed: {E(g["error"])}' if g["error"] else ""
+    return s + (f"<br>Network Report version {VERSION}" if credit else "")
 
 
 # ---------------------------------------------------------------- detail pages
@@ -1007,7 +1013,7 @@ def render_setup(cfg, msg="", ok=False):
                + (f'<div class="muted">{hint}</div>' if hint else "")
     fp = f'<p class="muted">Pinned OPNsense certificate fingerprint (SHA-256): {E(cfg["fingerprint"])}</p>' if cfg.get("fingerprint") else ""
     note = f'<div class="{"okmsg" if ok else "err"}">{E(msg)}</div>' if msg else ""
-    body = f"""<h1>Network Report settings</h1>
+    body = f"""<h1>Network Report settings <span class="ver">v{VERSION}</span></h1>
 <p class="sub">Connect to OPNsense with a <b>read-only</b> API key. The key is kept only on this Umbrel.</p>{note}
 <form method="post" action="/setup" class="card">
 {field("url", "OPNsense address", hint="Usually https://192.168.1.1")}
