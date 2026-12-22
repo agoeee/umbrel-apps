@@ -25,7 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import netinfo
 
-VERSION = "0.2.2"  # keep the same as version in umbrel-app.yml
+VERSION = "0.3.0"  # keep the same as version in umbrel-app.yml
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "netreport.sqlite")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
@@ -515,6 +515,30 @@ PERIODS = {"24h": (86400, "the last 24 hours"), "7d": (7 * 86400, "the last 7 da
            "60d": (60 * 86400, "the last 60 days")}
 
 
+def build_trends(conn, period, now, offset, first_run):
+    """Totals per hour (24h) or per day, oldest first, with empty hours and days filled in as zero."""
+    secs = PERIODS[period][0]
+    size = 3600 if secs <= 86400 else 86400
+    current = (now + offset) // size * size - offset
+    starts = [current - i * size for i in range(secs // size - 1, -1, -1)]
+    starts = [b for b in starts if b + size > first_run] or [current]
+
+    def series(table, col, value, where="1=1"):
+        got = {r["b"]: r["n"] or 0 for r in conn.execute(
+            f"SELECT (({col} + ?) / ?) * ? - ? b, {value} n FROM {table} WHERE {where} AND {col}>=? GROUP BY b",
+            (offset, size, size, offset, starts[0]))}
+        return [got.get(b, 0) for b in starts]
+
+    flows_done = to_int(meta_get(conn, "flows_done_hour", 0))
+    flow_starts = [b for b in starts if b <= flows_done]
+    return dict(size=size, starts=starts, current=current,
+                blocked=series("fw", "ts", "COUNT(*)", "kind='wan_block'"),
+                plex=series("fw", "ts", "COUNT(*)", "kind='plex'"),
+                dns_blocked=series("dns_client", "hour", "SUM(blocked)"),
+                dns_allowed=series("dns_client", "hour", "SUM(total-blocked)"),
+                flow_starts=flow_starts, data=series("flows", "hour", "SUM(bytes)")[:len(flow_starts)])
+
+
 def build_report(period):
     cfg = load_config()
     period = period if period in PERIODS else "24h"
@@ -540,9 +564,6 @@ def build_report(period):
                          WHERE kind='wan_block' AND ts>? GROUP BY dport ORDER BY n DESC LIMIT 10""", since)
         top_sources = q("""SELECT src, COUNT(*) n, COUNT(DISTINCT dport) p, MIN(ts) first, MAX(ts) last FROM fw
                            WHERE kind='wan_block' AND ts>? GROUP BY src ORDER BY n DESC LIMIT 10""", since)
-        bucket = 3600 if secs <= 86400 else 86400
-        timeline = q(f"""SELECT ((ts + {offset}) / {bucket}) * {bucket} - {offset} b, COUNT(*) n FROM fw
-                         WHERE kind='wan_block' AND ts>? GROUP BY b ORDER BY b""", since)
 
         plex_visitors = q("""SELECT src, COUNT(*) n, MIN(ts) first, MAX(ts) last FROM fw WHERE kind='plex' AND ts>?
                              GROUP BY src ORDER BY last DESC""", since)
@@ -584,6 +605,7 @@ def build_report(period):
         new_devs = q("""SELECT * FROM devices WHERE first_seen>? AND reserved=0 ORDER BY first_seen DESC""",
                      max(since, to_int(meta_get(conn, "first_run", now)) + 3600))
         first_run = to_int(meta_get(conn, "first_run", now))
+        trends = build_trends(conn, period, now, offset, first_run)
         dev_dns = {r["client"]: r for r in q("SELECT client, SUM(total) t, SUM(blocked) b FROM dns_client WHERE hour>=? GROUP BY client", hour_of(since))}
         dev_bytes = {r["src"]: r["b"] for r in q("SELECT src, SUM(bytes) b FROM flows WHERE hour>=? GROUP BY src", hour_of(since))}
         out_by_ip = q("SELECT dst ip, SUM(bytes) n FROM flows WHERE hour>=? GROUP BY dst", hour_of(since))
@@ -591,7 +613,7 @@ def build_report(period):
 
     return dict(dev_dns=dev_dns, dev_bytes=dev_bytes, out_countries=by_country(out_by_ip), in_countries=by_country(in_by_ip),
                 cfg=cfg, period=period, label=label, secs=secs, now=now, offset=offset, names=names, rdns=rdns,
-                wan_total=wan_total, top_ports=top_ports, top_sources=top_sources, timeline=timeline, bucket=bucket,
+                wan_total=wan_total, top_ports=top_ports, top_sources=top_sources, trends=trends,
                 plex_visitors=plex_visitors, plex_bytes=plex_bytes, other_in=other_in, dns_tot=dns_tot,
                 top_blocked=top_blocked, blocked_by_dev=blocked_by_dev, dev_top_blocked=dev_top_blocked,
                 out_by_dev=out_by_dev, out_dest=out_dest, top_domains=top_domains, bypass=bypass, risky=risky,
@@ -665,6 +687,10 @@ def dev_name(r, ip):
     return link("/device", r["period"], f"<b>{E(title)}</b>", ip=ip) + tail
 
 
+def dev_link(r, ip):
+    return link("/device", r["period"], E(dev_title(r, ip)), ip=ip)
+
+
 def owner_name(ip):
     return netinfo.ip_info(ip)["owner"]
 
@@ -718,8 +744,8 @@ def table(headers, rows, empty):
 
 
 CSS = """
-:root{--bg:#f6f7f9;--card:#fff;--ink:#1c2430;--muted:#6b7684;--line:#e5e8ec;--accent:#2f6fde;--warn:#b55d00;--ok:#1f8a4c;--bar:#c9d8f5}
-@media (prefers-color-scheme:dark){:root{--bg:#11151b;--card:#1a2029;--ink:#e6e9ee;--muted:#93a0b0;--line:#2a323d;--accent:#6c9cff;--warn:#f0a34a;--ok:#4cc47f;--bar:#2c4370}}
+:root{--bg:#f6f7f9;--card:#fff;--ink:#1c2430;--muted:#6b7684;--line:#e5e8ec;--accent:#2f6fde;--warn:#b55d00;--ok:#1f8a4c;--s1:#257de0;--s2:#f47230}
+@media (prefers-color-scheme:dark){:root{--bg:#11151b;--card:#1a2029;--ink:#e6e9ee;--muted:#93a0b0;--line:#2a323d;--accent:#6c9cff;--warn:#f0a34a;--ok:#4cc47f;--s1:#338ced;--s2:#e76624}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
 main{max-width:1000px;margin:0 auto;padding:24px 16px 60px}h1{font-size:24px;margin:0}h2{font-size:19px;margin:0 0 4px}
 .sub{color:var(--muted);margin:2px 0 0}.top{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap;margin-bottom:18px}
@@ -734,8 +760,22 @@ td{border-bottom:1px solid var(--line);padding:8px;vertical-align:top}td.num,th.
 .muted{color:var(--muted);font-size:13px}.empty{color:var(--muted);font-style:italic}
 .flag{border-left:4px solid var(--warn);padding:8px 12px;margin:8px 0;background:color-mix(in srgb,var(--warn) 8%,transparent);border-radius:6px}
 .okmsg{border-left:4px solid var(--ok);padding:8px 12px;margin:8px 0;background:color-mix(in srgb,var(--ok) 8%,transparent);border-radius:6px}
-.bars{display:flex;align-items:flex-end;gap:2px;height:80px;margin:10px 0 2px}.bars div{flex:1;background:var(--bar);border-radius:2px 2px 0 0;min-height:1px}
-.axis{display:flex;justify-content:space-between;color:var(--muted);font-size:12px}
+.charts{overflow:visible}.pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:4px 32px}.chart{margin:14px 0 6px;min-width:0}.chart h3{margin:0}.chart .why{margin:0 0 8px;font-size:13px}
+.s1{background:var(--s1)}.s2{background:var(--s2)}.key{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px}
+.legend{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:13px;color:var(--muted)}
+.plot{position:relative;height:150px;margin:14px 14px 28px 52px}.tick{position:absolute;left:0;right:0;border-top:1px solid var(--line)}
+.tick span{position:absolute;right:100%;top:-9px;margin-right:8px;font-size:12px;line-height:17px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.cols{position:absolute;inset:0;display:flex}.col{position:relative;flex:1;min-width:0;display:flex;flex-direction:column;justify-content:flex-end;align-items:center}
+.col>i{display:block;width:calc(100% - 2px);max-width:24px;min-height:1px}.col>i:first-child{border-radius:4px 4px 0 0}.col>i+i{border-top:2px solid var(--card)}
+.col:hover{background:color-mix(in srgb,var(--muted) 14%,transparent)}
+.col>em{position:absolute;top:100%;left:50%;transform:translateX(-50%);margin-top:5px;font-style:normal;font-size:12px;line-height:17px;color:var(--muted);white-space:nowrap}
+.tip{display:none;position:absolute;z-index:5;bottom:calc(100% + 6px);left:0;padding:7px 10px;font-size:13px;line-height:1.45;white-space:nowrap;background:var(--card);border:1px solid var(--line);border-radius:8px;box-shadow:0 4px 14px rgba(0,0,0,.18);pointer-events:none}
+.tip.r{left:auto;right:0}.tip.m{left:50%;transform:translateX(-50%)}.tip span{display:block}.col:hover .tip{display:block}
+details summary{cursor:pointer;color:var(--muted);font-size:13px}details table{margin-top:6px}
+.hbars{display:grid;grid-template-columns:minmax(0,38%) 1fr;gap:7px 12px;align-items:center;margin:8px 0 18px;font-size:14px}.hl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hb{display:flex;align-items:center;gap:8px}.hb i{height:14px;min-width:2px;border-radius:0 4px 4px 0}.hb span{white-space:nowrap}
+@media (max-width:480px){.col>em.alt{display:none}}
+@media (forced-colors:active){.s1,.s2{forced-color-adjust:none}}
 .err{border:1px solid var(--warn);color:var(--warn);border-radius:8px;padding:10px 14px;margin:12px 0}
 form label{display:block;margin:12px 0 4px;font-weight:600}input{width:100%;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink);font:inherit}
 button{margin-top:16px;padding:8px 18px;border:0;border-radius:8px;background:var(--accent);color:#fff;font:inherit;cursor:pointer}
@@ -751,6 +791,95 @@ footer{color:var(--muted);font-size:13px;margin-top:24px}footer a{color:var(--mu
 def page(title, body):
     return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{E(title)}</title><style>{CSS}</style></head><body><main>{body}</main></body></html>"""
+
+
+# ---------------------------------------------------------------- charts (plain HTML and CSS; the page allows no scripts)
+
+def nice_ticks(top):
+    """Round axis values from 0 to at least top, in at most five steps."""
+    step = 1
+    while step * 4 < top:
+        step = step * 5 // 2 if str(step)[0] == "2" else step * 2
+    return [i * step for i in range(-(-max(top, 1) // step) + 1)]
+
+
+def short_num(n):
+    if n < 10000:
+        return f"{n:,}"
+    return f"{n / 1000:g}K" if n < 1000000 else f"{n / 1000000:g}M"
+
+
+def short_bytes(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1000:
+            return f"{n:g} {unit}"
+        n /= 1000
+    return f"{n:g} TB"
+
+
+def time_chart(r, title, why, starts, series, fmt=lambda n: f"{n:,}", tick=short_num, empty="Nothing in this period."):
+    """Columns over time. series is [(name, css class, values)], stacked from the bottom up."""
+    t, off = r["trends"], r["offset"]
+    hourly = t["size"] == 3600
+    head = f'<figure class="chart"><figcaption><h3>{title}</h3><p class="why">{why}</p></figcaption>'
+    totals = [sum(v) for v in zip(*(s[2] for s in series))]
+    if not any(totals):
+        return head + f'<p class="empty">{empty}</p></figure>'
+
+    def when(b, full=True):
+        dt = datetime.fromtimestamp(b, timezone(timedelta(seconds=off)))
+        if hourly:
+            hour = dt.strftime("%I %p").lstrip("0")
+            return f'{dt.strftime("%b")} {dt.day}, {hour}' if full else hour
+        return (dt.strftime("%a, ") if full else "") + f'{dt.strftime("%b")} {dt.day}'
+
+    ticks = nice_ticks(max(totals))
+    top = ticks[-1]
+    grid = "".join(f'<div class="tick" style="bottom:{100 * x / top:.2f}%"><span>{tick(x)}</span></div>' for x in ticks)
+    n = len(starts)
+    every = next(k for k in (1, 2, 3, 4, 6, 7, 10, 14) if n / k <= 7)
+    cols, rows = [], []
+    for i, b in enumerate(starts):
+        parts = [(name, cls, vals[i]) for name, cls, vals in series]
+        so_far = " (so far)" if b == t["current"] else ""
+        fills = "".join(f'<i class="{cls}" style="height:{100 * v / top:.2f}%"></i>' for _, cls, v in reversed(parts) if v)
+        lines = "".join(f'<span><i class="key {cls}"></i>{name} <b>{fmt(v)}</b></span>' for name, cls, v in parts)
+        label = f'<em{" class=alt" if (n - 1 - i) // every % 2 else ""}>{when(b, False)}</em>' if (n - 1 - i) % every == 0 else ""
+        side = " r" if i >= n * 2 / 3 else " m" if i >= n / 3 else ""
+        cols.append(f'<div class="col">{fills}{label}<div class="tip{side}"><b>{when(b)}{so_far}</b>{lines}</div></div>')
+        rows.append([when(b) + so_far] + [fmt(v) for _, _, v in parts])
+    legend = ""
+    if len(series) > 1:
+        legend = '<div class="legend">' + "".join(f'<span><i class="key {cls}"></i>{name}</span>' for name, cls, _ in series) + "</div>"
+    return (head + legend + f'<div class="plot">{grid}<div class="cols">{"".join(cols)}</div></div>'
+            f'<details><summary>Show the numbers</summary>'
+            + table(["Hour" if hourly else "Day"] + [s[0] for s in series], rows[::-1], "") + "</details></figure>")
+
+
+def bar_chart(title, rows, fmt=lambda n: f"{n:,}", cls="s1"):
+    """Sideways bars, biggest first. rows is [(label html, value)]. The table below each one has the detail."""
+    rows = [x for x in rows if x[1]][:8]
+    if len(rows) < 2:
+        return ""
+    top = max(v for _, v in rows)
+    body = "".join(f'<div class="hl">{label}</div><div class="hb"><i class="{cls}" style="width:calc((100% - 74px) * {v / top:.4f})"></i><span>{fmt(v)}</span></div>'
+                   for label, v in rows)
+    return f'<figure class="chart"><figcaption><h3>{title}</h3></figcaption><div class="hbars">{body}</div></figure>'
+
+
+def render_trends(r):
+    t = r["trends"]
+    each = "hour" if t["size"] == 3600 else "day"
+    return ('<section class="card charts"><h2>Charts</h2><p class="why">Hover over or tap a column for its numbers.</p><div class="pair">'
+            + time_chart(r, f"Blocked attempts per {each}", "From the internet. Mostly automated scanning; a steady level is normal.",
+                         t["starts"], [("Blocked", "s1", t["blocked"])])
+            + time_chart(r, f"Name lookups per {each}", "Every site or service your devices asked for.",
+                         t["starts"], [("Allowed", "s1", t["dns_allowed"]), ("Ads and trackers blocked", "s2", t["dns_blocked"])])
+            + time_chart(r, f"Internet data per {each}", "Sent and received by all devices. Added after each hour ends.",
+                         t["flow_starts"], [("Data", "s1", t["data"])], fmt_bytes, short_bytes, "No traffic totals yet. These fill in once an hour.")
+            + time_chart(r, f"Remote Plex connections per {each}", "One person streaming can open many connections.",
+                         t["starts"], [("Connections", "s1", t["plex"])], empty="No one connected to Plex from the internet in this period.")
+            + "</div></section>")
 
 
 def render_report(r):
@@ -777,6 +906,8 @@ def render_report(r):
                f'<div class="tile"><div class="n">{len(r["plex_visitors"])}</div><div class="t">internet addresses connected to Plex</div></div>'
                f'<div class="tile"><div class="n" style="color:{"var(--warn)" if flags else "var(--ok)"}">{flags}</div><div class="t">things worth a look</div></div>'
                '</div>')
+
+    out.append(render_trends(r))
 
     # worth a look
     items = []
@@ -831,18 +962,13 @@ def render_report(r):
                + "</section>")
 
     # blocked inbound
-    tl = r["timeline"]
-    bars = ""
-    if tl:
-        mx = max(x["n"] for x in tl)
-        bars = '<div class="bars">' + "".join(
-            f'<div title="{fmt_time(x["b"], off)}: {x["n"]:,}" style="height:{max(2, int(x["n"] * 100 / mx))}%"></div>' for x in tl) + "</div>"
-        bars += f'<div class="axis"><span>{fmt_time(tl[0]["b"], off)}</span><span>{"per hour" if r["bucket"] == 3600 else "per day"}</span><span>{fmt_time(tl[-1]["b"], off)}</span></div>'
+    charts = '<div class="pair">' + bar_chart("Most-wanted services", [(E(PORTS[p["dport"]][0]) if p["dport"] in PORTS else f'Port {p["dport"]}', p["n"]) for p in r["top_ports"]]) \
+        + bar_chart("Countries it came from", [(E(c), n) for c, n, _ in r["in_countries"]]) + "</div>"
     ports = [[port_desc(p["dport"], p["proto"]), f'{p["n"]:,}', f'{p["s"]:,}'] for p in r["top_ports"]]
     srcs = [[*net_cells(r, s["src"]), f'{s["n"]:,}', f'{s["p"]}', ago(s["last"], now)] for s in r["top_sources"]]
     out.append('<section class="card"><h2>Blocked from the internet</h2>'
                '<p class="why">Automated scanners knock on every address on the internet all day, looking for anything left open. '
-               'All of these were blocked. Nothing to do here; it shows the firewall doing its job.</p>' + bars
+               'All of these were blocked. Nothing to do here; it shows the firewall doing its job.</p>' + charts
                + '<h3>What they were looking for</h3>' + table(["Service", "Attempts", "Addresses"], ports, "Nothing blocked in this period.")
                + '<h3>Who knocked the most</h3>' + table(["Address", "Owner of the address", "Approximate location", "Attempts", "Ports tried", "Last"], srcs, "Nothing blocked in this period.")
                + '<h3>Where they came from</h3><p class="why">Attackers usually rent or hijack computers in other countries, so this is where the computer is, not who is behind it.</p>'
@@ -859,7 +985,8 @@ def render_report(r):
     out.append('<section class="card"><h2>Ads &amp; trackers blocked</h2>'
                '<p class="why">Devices that tried to reach advertising or tracking companies. The firewall answered "nothing there", so nothing was sent. '
                'A device with a high share of blocked lookups (smart TVs often are) is mostly phoning home to advertisers.</p>'
-               '<h3>Most blocked</h3>' + table(["Tracker / ad domain", "Belongs to", "Times blocked", "Devices"], tb, "Nothing blocked yet.")
+               + bar_chart("Devices with the most blocked", [(dev_link(r, x["client"]), x["b"]) for x in r["blocked_by_dev"]], cls="s2")
+               + '<h3>Most blocked</h3>' + table(["Tracker / ad domain", "Belongs to", "Times blocked", "Devices"], tb, "Nothing blocked yet.")
                + '<h3>By device</h3>' + table(["Device", "Blocked", "Share of its lookups", "Mostly"], bd, "Nothing blocked yet.")
                + "</section>")
 
@@ -872,6 +999,8 @@ def render_report(r):
     out.append('<section class="card"><h2>What is leaving the house</h2>'
                '<p class="why">Which devices used the internet the most (data sent and received), where that data went, and what they looked up most. '
                'Look for a device that has no reason to be busy, like a camera or printer near the top.</p>'
+               + '<div class="pair">' + bar_chart("Data by device", [(dev_link(r, x["src"]), x["b"]) for x in r["out_by_dev"]], fmt_bytes)
+               + bar_chart("Data by country", [(E(c), n) for c, n, _ in r["out_countries"]], fmt_bytes) + "</div>"
                + table(["Device", "Data", "Internet addresses", "Biggest destinations", "Most looked-up names"], ob,
                        "No traffic totals yet. These fill in once an hour.")
                + '<h3>Which countries</h3><p class="why">Where the servers are, approximately. Big companies use servers all over the world.</p>'
