@@ -150,6 +150,9 @@ def init_db():
     os.makedirs(DATA_DIR, exist_ok=True)
     with db() as conn:
         conn.executescript(SCHEMA)
+        # 0.1.0 stored the first part of an address ("192") as the name when there was no name.
+        conn.execute("UPDATE devices SET name='' WHERE name<>'' AND name NOT GLOB '*[^0-9]*'")
+        conn.execute("UPDATE rdns SET name='' WHERE name=ip")
 
 
 def meta_get(conn, k, default=None):
@@ -217,6 +220,19 @@ def is_public(ip):
         return False
 
 
+def reverse_name(ip):
+    """Reverse DNS. Alpine returns the address itself when there is no name, so treat that as no name."""
+    try:
+        name = socket.gethostbyaddr(ip)[0]
+    except (OSError, UnicodeError):
+        return ""
+    try:
+        ipaddress.ip_address(name)
+        return ""
+    except ValueError:
+        return name
+
+
 def to_int(v, default=0):
     try:
         return int(v)
@@ -276,10 +292,7 @@ def collect_devices(cfg, conn, now):
 
     # Names for devices the API did not name: ask the firewall's DNS (e.g. 192.168.1.20 -> nas.internal).
     def ptr(ip):
-        try:
-            return socket.gethostbyaddr(ip)[0].split(".")[0]
-        except (OSError, UnicodeError):
-            return ""
+        return reverse_name(ip).split(".")[0]
 
     unnamed = [r for r in rows.values() if r["ip"] and not r["name"]]
     if unnamed:
@@ -416,10 +429,7 @@ def lookup_names(conn, now):
            GROUP BY ip ORDER BY MAX(n) DESC LIMIT 60""", (since, since, since, since, now - 7 * 86400))]
 
     def one(ip):
-        try:
-            return ip, socket.gethostbyaddr(ip)[0]
-        except (OSError, UnicodeError):
-            return ip, ""
+        return ip, reverse_name(ip)
 
     socket.setdefaulttimeout(3)
     with ThreadPoolExecutor(8) as pool:
@@ -661,7 +671,7 @@ def render_report(r):
 
     # summary tiles
     wt, dt = r["wan_total"], r["dns_tot"]
-    flags = len(r["bypass"]) + len(r["risky"]) + len(r["other_in"]) + len(r["new_devs"])
+    flags = len({x["src"] for x in r["bypass"]}) + len(r["risky"]) + len(r["other_in"]) + len(r["new_devs"])
     out.append('<div class="tiles">'
                f'<div class="tile"><div class="n">{wt["n"]:,}</div><div class="t">attempts from the internet blocked, from {wt["s"]:,} addresses</div></div>'
                f'<div class="tile"><div class="n">{dt["b"]:,}</div><div class="t">ad &amp; tracker lookups blocked, out of {dt["t"]:,} lookups</div></div>'
@@ -677,9 +687,14 @@ def render_report(r):
     for x in r["risky"]:
         items.append(f'<div class="flag">{dev_name(r, x["src"])} connected to {E(x["dst"])} on port {x["dport"]}: {E(RISKY_OUTBOUND.get(x["dport"], ""))}. '
                      f'{x["n"]} times, last {ago(x["last"], now)}. Unusual for a home device; worth checking what it is doing.</div>')
+    by_src = {}
     for x in r["bypass"]:
-        items.append(f'<div class="flag">{dev_name(r, x["src"])} looks up names using {E(x["dst"])} ({E(DNS_PORTS.get(x["dport"], ""))}) instead of your firewall. '
-                     f'Its lookups skip your ad blocking. {x["n"]} times, last {ago(x["last"], now)}. Common for some TVs and streaming boxes.</div>')
+        by_src.setdefault(x["src"], []).append(x)
+    for src, xs in by_src.items():
+        servers = ", ".join(sorted({x["dst"] for x in xs}))
+        items.append(f'<div class="flag">{dev_name(r, src)} asked an outside DNS server ({E(servers)}) instead of your firewall. '
+                     f'Those lookups skip your ad blocking. {sum(x["n"] for x in xs):,} times, last {ago(max(x["last"] for x in xs), now)}. '
+                     'Usually harmless: common for TVs, streaming boxes and servers.</div>')
     for d in r["new_devs"]:
         items.append(f'<div class="flag">New device joined: <b>{E(d["name"] or d["vendor"] or "unknown")}</b> {E(d["ip"])} '
                      f'<span class="muted">({E(d["mac"])}, first seen {fmt_time(d["first_seen"], off)})</span>. If you do not recognize it, check your Wi-Fi password.</div>')
