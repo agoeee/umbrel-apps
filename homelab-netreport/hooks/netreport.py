@@ -23,9 +23,12 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import netinfo
+
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "netreport.sqlite")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+GEO_DIR = os.path.join(DATA_DIR, "geo")
 LISTEN_PORT = int(os.environ.get("PORT", "8080"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 KEEP_DAYS = 31
@@ -40,6 +43,7 @@ DEFAULT_CONFIG = {
     "plex_ip": "",
     "plex_port_outside": "32400",
     "plex_port_inside": "32400",
+    "names": "",
 }
 
 # Plain-English names for the ports that scanners and malware look for.
@@ -238,6 +242,20 @@ def to_int(v, default=0):
         return int(v)
     except (TypeError, ValueError):
         return default
+
+
+def parse_names(text):
+    """Lines like '192.168.1.20 Office printer' -> {ip: name}. Also returns the lines that make no sense."""
+    names, bad = {}, []
+    for line in (text or "").splitlines():
+        parts = line.replace(",", " ").replace("\t", " ").split(None, 1)
+        if not parts:
+            continue
+        try:
+            names[str(ipaddress.ip_address(parts[0]))] = parts[1].strip()[:60]
+        except (ValueError, IndexError):
+            bad.append(line.strip()[:60])
+    return names, bad
 
 
 def hour_of(ts):
@@ -497,15 +515,21 @@ PERIODS = {"24h": (86400, "the last 24 hours"), "7d": (7 * 86400, "the last 7 da
 
 def build_report(period):
     cfg = load_config()
-    secs, label = PERIODS.get(period, PERIODS["24h"])
+    period = period if period in PERIODS else "24h"
+    secs, label = PERIODS[period]
     now = int(time.time())
     since = now - secs
     with db() as conn:
         offset = to_int(meta_get(conn, "utc_offset", 0))
         names = {}
-        for d in conn.execute("SELECT ip, name, vendor, reserved, first_seen FROM devices ORDER BY last_seen"):
+        labels = parse_names(cfg.get("names"))[0]
+        for d in conn.execute("SELECT * FROM devices ORDER BY last_seen"):
             if d["ip"]:
+                d = dict(d)
+                d["name"] = labels.get(d["ip"]) or ("" if d["name"] == "*" else d["name"])
                 names[d["ip"]] = d
+        for ip, label_ in labels.items():
+            names.setdefault(ip, {"ip": ip, "name": label_, "vendor": "", "mac": "", "reserved": 1, "first_seen": 0, "last_seen": 0})
         rdns = {r["ip"]: r["name"] for r in conn.execute("SELECT ip, name FROM rdns")}
         q = lambda sql, *a: conn.execute(sql, a).fetchall()
 
@@ -558,8 +582,13 @@ def build_report(period):
         new_devs = q("""SELECT * FROM devices WHERE first_seen>? AND reserved=0 ORDER BY first_seen DESC""",
                      max(since, to_int(meta_get(conn, "first_run", now)) + 3600))
         first_run = to_int(meta_get(conn, "first_run", now))
+        dev_dns = {r["client"]: r for r in q("SELECT client, SUM(total) t, SUM(blocked) b FROM dns_client WHERE hour>=? GROUP BY client", hour_of(since))}
+        dev_bytes = {r["src"]: r["b"] for r in q("SELECT src, SUM(bytes) b FROM flows WHERE hour>=? GROUP BY src", hour_of(since))}
+        out_by_ip = q("SELECT dst ip, SUM(bytes) n FROM flows WHERE hour>=? GROUP BY dst", hour_of(since))
+        in_by_ip = q("SELECT src ip, COUNT(*) n FROM fw WHERE kind='wan_block' AND ts>? GROUP BY src", since)
 
-    return dict(cfg=cfg, period=period, label=label, secs=secs, now=now, offset=offset, names=names, rdns=rdns,
+    return dict(dev_dns=dev_dns, dev_bytes=dev_bytes, out_countries=by_country(out_by_ip), in_countries=by_country(in_by_ip),
+                cfg=cfg, period=period, label=label, secs=secs, now=now, offset=offset, names=names, rdns=rdns,
                 wan_total=wan_total, top_ports=top_ports, top_sources=top_sources, timeline=timeline, bucket=bucket,
                 plex_visitors=plex_visitors, plex_bytes=plex_bytes, other_in=other_in, dns_tot=dns_tot,
                 top_blocked=top_blocked, blocked_by_dev=blocked_by_dev, dev_top_blocked=dev_top_blocked,
@@ -567,9 +596,26 @@ def build_report(period):
                 new_devs=new_devs, first_run=first_run)
 
 
+def by_country(rows):
+    """[(country, amount, addresses)] biggest first."""
+    tot = {}
+    for r in rows:
+        c = netinfo.ip_info(r["ip"])["country"]
+        if c:
+            a = tot.setdefault(c, [0, 0])
+            a[0] += r["n"] or 0
+            a[1] += 1
+    return sorted(((c, a[0], a[1]) for c, a in tot.items()), key=lambda x: -x[1])
+
+
 # ---------------------------------------------------------------- HTML
 
 E = html.escape
+
+
+def link(path, period, text, **args):
+    """text must already be escaped."""
+    return f'<a href="{path}?{E(urllib.parse.urlencode({**args, "period": period}))}">{text}</a>'
 
 
 def fmt_bytes(n):
@@ -597,18 +643,61 @@ def ago(ts, now):
     return f"{round(d / 86400)} days ago"
 
 
-def dev_name(r, ip):
+def dev_title(r, ip):
+    """Plain-text name for a home device."""
     d = r["names"].get(ip)
     if d and d["name"]:
-        return f'<b>{E(d["name"])}</b> <span class="muted">{E(ip)}</span>'
-    if d and d["vendor"]:
-        return f'<b>{E(d["vendor"])} device</b> <span class="muted">{E(ip)}</span>'
-    return f"<b>{E(ip)}</b>"
+        return d["name"]
+    if d:
+        kind = netinfo.device_kind(d["vendor"], d["mac"])
+        if kind:
+            return kind[0].upper() + kind[1:]
+        if d["vendor"]:
+            return d["vendor"] + " device"
+    return ip
+
+
+def dev_name(r, ip):
+    title = dev_title(r, ip)
+    tail = f' <span class="muted">{E(ip)}</span>' if title != ip else ""
+    return link("/device", r["period"], f"<b>{E(title)}</b>", ip=ip) + tail
+
+
+def owner_name(ip):
+    return netinfo.ip_info(ip)["owner"]
 
 
 def net_name(r, ip):
     n = r["rdns"].get(ip)
-    return f'{E(ip)}<br><span class="muted">{E(n)}</span>' if n else f'{E(ip)}<br><span class="muted">no name</span>'
+    return link("/ip", r["period"], E(ip), addr=ip) + (f'<br><span class="muted">{E(n)}</span>' if n else "")
+
+
+def net_cells(r, ip):
+    """Address, owner and location, as three table cells."""
+    i = netinfo.ip_info(ip)
+    unknown = '<span class="muted">unknown</span>'
+    return [net_name(r, ip), E(i["owner"]) or unknown, E(netinfo.place(i)) or unknown]
+
+
+def net_inline(r, ip):
+    """One line: owner and country, falling back to the name or number."""
+    i = netinfo.ip_info(ip)
+    text = i["owner"] or r["rdns"].get(ip) or ip
+    return link("/ip", r["period"], E(text), addr=ip) + (f' <span class="muted">{E(i["country"])}</span>' if i["country"] else "")
+
+
+def dom_cells(r, name):
+    owner, use = netinfo.domain_info(name)
+    who = f'{E(owner)}<br><span class="muted">{E(use)}</span>' if owner else '<span class="muted">not in the built-in list; open it for more</span>'
+    return [link("/domain", r["period"], f"<b>{E(name)}</b>", name=name), who]
+
+
+def dom_inline(r, names):
+    out = []
+    for n in names:
+        owner = netinfo.domain_info(n)[0]
+        out.append(link("/domain", r["period"], E(n), name=n) + (f' <span class="muted">{E(owner)}</span>' if owner else ""))
+    return "<br>".join(out)
 
 
 def port_desc(port, proto=""):
@@ -648,6 +737,10 @@ td{border-bottom:1px solid var(--line);padding:8px;vertical-align:top}td.num,th.
 .err{border:1px solid var(--warn);color:var(--warn);border-radius:8px;padding:10px 14px;margin:12px 0}
 form label{display:block;margin:12px 0 4px;font-weight:600}input{width:100%;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink);font:inherit}
 button{margin-top:16px;padding:8px 18px;border:0;border-radius:8px;background:var(--accent);color:#fff;font:inherit;cursor:pointer}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+textarea{width:100%;min-height:140px;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink);font:14px/1.5 ui-monospace,Consolas,monospace}
+dl{display:grid;grid-template-columns:minmax(120px,max-content) 1fr;gap:6px 18px;margin:0}dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:0 28px}
 footer{color:var(--muted);font-size:13px;margin-top:24px}footer a{color:var(--muted)}
 """
 
@@ -682,21 +775,21 @@ def render_report(r):
     # worth a look
     items = []
     for x in r["other_in"]:
-        items.append(f'<div class="flag"><b>Something other than Plex was let in from the internet:</b> {E(x["src"])} → {E(x["dst"])} port {x["dport"]} '
+        items.append(f'<div class="flag"><b>Something other than Plex was let in from the internet:</b> {net_inline(r, x["src"])} → {E(x["dst"])} port {x["dport"]} '
                      f'({x["n"]} times, last {ago(x["last"], now)}). Rule: {E(x["label"] or "unknown")}. If you did not set up a port forward for this, look at it in OPNsense.</div>')
     for x in r["risky"]:
-        items.append(f'<div class="flag">{dev_name(r, x["src"])} connected to {E(x["dst"])} on port {x["dport"]}: {E(RISKY_OUTBOUND.get(x["dport"], ""))}. '
+        items.append(f'<div class="flag">{dev_name(r, x["src"])} connected to {net_inline(r, x["dst"])} on port {x["dport"]}: {E(RISKY_OUTBOUND.get(x["dport"], ""))}. '
                      f'{x["n"]} times, last {ago(x["last"], now)}. Unusual for a home device; worth checking what it is doing.</div>')
     by_src = {}
     for x in r["bypass"]:
         by_src.setdefault(x["src"], []).append(x)
     for src, xs in by_src.items():
-        servers = ", ".join(sorted({x["dst"] for x in xs}))
+        servers = ", ".join(f"{owner_name(ip)} {ip}".strip() for ip in sorted({x["dst"] for x in xs}))
         items.append(f'<div class="flag">{dev_name(r, src)} asked an outside DNS server ({E(servers)}) instead of your firewall. '
                      f'Those lookups skip your ad blocking. {sum(x["n"] for x in xs):,} times, last {ago(max(x["last"] for x in xs), now)}. '
                      'Usually harmless: common for TVs, streaming boxes and servers.</div>')
     for d in r["new_devs"]:
-        items.append(f'<div class="flag">New device joined: <b>{E(d["name"] or d["vendor"] or "unknown")}</b> {E(d["ip"])} '
+        items.append(f'<div class="flag">New device joined: {dev_name(r, d["ip"])} '
                      f'<span class="muted">({E(d["mac"])}, first seen {fmt_time(d["first_seen"], off)})</span>. If you do not recognize it, check your Wi-Fi password.</div>')
     if not items:
         items.append('<div class="okmsg">Nothing unusual found: no unexpected incoming connections, no risky outgoing connections, and no new devices.</div>')
@@ -705,15 +798,30 @@ def render_report(r):
     # plex
     rows = []
     for v in r["plex_visitors"]:
-        rows.append([net_name(r, v["src"]), f'<span class="num">{v["n"]:,}</span>', fmt_time(v["first"], off),
+        rows.append([*net_cells(r, v["src"]), f'<span class="num">{v["n"]:,}</span>', fmt_time(v["first"], off),
                      f'{fmt_time(v["last"], off)}<br><span class="muted">{ago(v["last"], now)}</span>',
                      fmt_bytes(r["plex_bytes"].get(v["src"], 0)) if r["plex_bytes"].get(v["src"]) else '<span class="muted">-</span>'])
     out.append('<section class="card"><h2>Plex remote access</h2>'
                f'<p class="why">Every internet address that connected to Plex through your firewall (outside port {E(cfg["plex_port_outside"])}). '
                'Each person streaming usually shows up as one or two addresses: their home internet, or their phone network. '
                'If you see far more addresses than people you share with, check <b>Plex → Settings → Users</b>.</p>'
-               + table(["Address (provider name)", "Connections", "First seen", "Last seen", "Data exchanged"], rows,
+               + table(["Address", "Internet provider", "Approximate location", "Connections", "First seen", "Last seen", "Data exchanged"], rows,
                        "No one connected to Plex from the internet in this period.")
+               + "</section>")
+
+    # devices
+    devs = []
+    for ip, d in sorted(r["names"].items(), key=lambda kv: ipaddress.ip_address(kv[0])):
+        dns = r["dev_dns"].get(ip)
+        kind = netinfo.device_kind(d["vendor"], d["mac"])
+        devs.append([dev_name(r, ip), E(kind) or '<span class="muted">unknown</span>', E(d["vendor"]) or '<span class="muted">unknown</span>',
+                     fmt_bytes(r["dev_bytes"][ip]) if r["dev_bytes"].get(ip) else '<span class="muted">-</span>',
+                     f'{dns["t"]:,} <span class="muted">({dns["b"]:,} blocked)</span>' if dns else '<span class="muted">-</span>',
+                     ago(d["last_seen"], now) if d["last_seen"] else '<span class="muted">not seen yet</span>'])
+    out.append('<section class="card"><h2>Your devices</h2>'
+               '<p class="why">Everything seen on your home network. Click a device to see which companies it talks to and where they are. '
+               '"What it is" is a guess from the manufacturer. You can name devices yourself in <a href="/setup#names">Settings</a>.</p>'
+               + table(["Device", "What it is", "Manufacturer", "Internet data", "Name lookups", "Last seen"], devs, "No devices found yet.")
                + "</section>")
 
     # blocked inbound
@@ -725,45 +833,170 @@ def render_report(r):
             f'<div title="{fmt_time(x["b"], off)}: {x["n"]:,}" style="height:{max(2, int(x["n"] * 100 / mx))}%"></div>' for x in tl) + "</div>"
         bars += f'<div class="axis"><span>{fmt_time(tl[0]["b"], off)}</span><span>{"per hour" if r["bucket"] == 3600 else "per day"}</span><span>{fmt_time(tl[-1]["b"], off)}</span></div>'
     ports = [[port_desc(p["dport"], p["proto"]), f'{p["n"]:,}', f'{p["s"]:,}'] for p in r["top_ports"]]
-    srcs = [[net_name(r, s["src"]), f'{s["n"]:,}', f'{s["p"]}', ago(s["last"], now)] for s in r["top_sources"]]
+    srcs = [[*net_cells(r, s["src"]), f'{s["n"]:,}', f'{s["p"]}', ago(s["last"], now)] for s in r["top_sources"]]
     out.append('<section class="card"><h2>Blocked from the internet</h2>'
                '<p class="why">Automated scanners knock on every address on the internet all day, looking for anything left open. '
                'All of these were blocked. Nothing to do here; it shows the firewall doing its job.</p>' + bars
                + '<h3>What they were looking for</h3>' + table(["Service", "Attempts", "Addresses"], ports, "Nothing blocked in this period.")
-               + '<h3>Who knocked the most</h3>' + table(["Address (provider name)", "Attempts", "Ports tried", "Last"], srcs, "Nothing blocked in this period.")
+               + '<h3>Who knocked the most</h3>' + table(["Address", "Owner of the address", "Approximate location", "Attempts", "Ports tried", "Last"], srcs, "Nothing blocked in this period.")
+               + '<h3>Where they came from</h3><p class="why">Attackers usually rent or hijack computers in other countries, so this is where the computer is, not who is behind it.</p>'
+               + table(["Country", "Attempts", "Addresses"], [[E(c), f"{n:,}", f"{k:,}"] for c, n, k in r["in_countries"][:8]], NO_GEO)
                + "</section>")
 
     # trackers
-    tb = [[f'<b>{E(x["domain"])}</b>', f'{x["n"]:,}', f'{x["c"]}'] for x in r["top_blocked"]]
+    tb = [[*dom_cells(r, x["domain"]), f'{x["n"]:,}', f'{x["c"]}'] for x in r["top_blocked"]]
     bd = []
     for x in r["blocked_by_dev"]:
         pct = 100 * x["b"] / x["t"] if x["t"] else 0
         bd.append([dev_name(r, x["client"]), f'{x["b"]:,}', f'{pct:.0f}%',
-                   '<span class="muted">' + E(", ".join(r["dev_top_blocked"].get(x["client"], []))) + "</span>"])
+                   dom_inline(r, r["dev_top_blocked"].get(x["client"], []))])
     out.append('<section class="card"><h2>Ads &amp; trackers blocked</h2>'
                '<p class="why">Devices that tried to reach advertising or tracking companies. The firewall answered "nothing there", so nothing was sent. '
                'A device with a high share of blocked lookups (smart TVs often are) is mostly phoning home to advertisers.</p>'
-               '<h3>Most blocked</h3>' + table(["Tracker / ad domain", "Times blocked", "Devices"], tb, "Nothing blocked yet.")
+               '<h3>Most blocked</h3>' + table(["Tracker / ad domain", "Belongs to", "Times blocked", "Devices"], tb, "Nothing blocked yet.")
                + '<h3>By device</h3>' + table(["Device", "Blocked", "Share of its lookups", "Mostly"], bd, "Nothing blocked yet.")
                + "</section>")
 
     # outbound
     ob = []
     for x in r["out_by_dev"]:
-        dests = "<br>".join(f'{E(r["rdns"].get(ip) or ip)} <span class="muted">{fmt_bytes(b)}</span>' for ip, b in r["out_dest"].get(x["src"], []))
-        doms = E(", ".join(r["top_domains"].get(x["src"], [])))
-        ob.append([dev_name(r, x["src"]), fmt_bytes(x["b"]), f'{x["d"]:,}', dests, f'<span class="muted">{doms}</span>'])
+        dests = "<br>".join(f'{net_inline(r, ip)} <span class="muted">{fmt_bytes(b)}</span>' for ip, b in r["out_dest"].get(x["src"], []))
+        doms = dom_inline(r, r["top_domains"].get(x["src"], []))
+        ob.append([dev_name(r, x["src"]), fmt_bytes(x["b"]), f'{x["d"]:,}', dests, doms])
     out.append('<section class="card"><h2>What is leaving the house</h2>'
                '<p class="why">Which devices used the internet the most (data sent and received), where that data went, and what they looked up most. '
                'Look for a device that has no reason to be busy, like a camera or printer near the top.</p>'
                + table(["Device", "Data", "Internet addresses", "Biggest destinations", "Most looked-up names"], ob,
                        "No traffic totals yet. These fill in once an hour.")
+               + '<h3>Which countries</h3><p class="why">Where the servers are, approximately. Big companies use servers all over the world.</p>'
+               + table(["Country", "Data", "Addresses"], [[E(c), fmt_bytes(n), f"{k:,}"] for c, n, k in r["out_countries"][:10]], NO_GEO)
                + "</section>")
 
     last = f'Updated {ago(STATUS["last_run"], now)}' if STATUS["last_run"] else "Waiting for first update"
     out.append(f'<footer>{last}, refreshes every {POLL_SECONDS} seconds. Read-only: this app cannot change anything on your firewall. '
-               f'Keeps {KEEP_DAYS} days of history. <a href="/setup">Settings</a></footer>')
+               f'Keeps {KEEP_DAYS} days of history. <a href="/setup">Settings</a><br>{geo_note()}</footer>')
     return page("Network Report", "".join(out))
+
+
+NO_GEO = "No location information yet."
+
+
+def geo_note():
+    credit = 'Owner and location: <a href="https://db-ip.com" rel="noreferrer">IP Geolocation by DB-IP</a>'
+    g = netinfo.GEO
+    if g["month"]:
+        s = f'{credit}, {E(g["month"])}. Looked up on this Umbrel; your addresses are not sent anywhere. Locations are estimates.'
+    elif g["busy"]:
+        s = "Downloading the owner and location database (about 60 MB). This happens once a month."
+    else:
+        s = "No owner and location database yet."
+    return s + (f' Last download failed: {E(g["error"])}' if g["error"] else "")
+
+
+# ---------------------------------------------------------------- detail pages
+
+def facts(pairs):
+    return "<dl>" + "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in pairs if v) + "</dl>"
+
+
+def detail_page(r, title, sub, body):
+    nav = f'<nav><a href="/?period={r["period"]}">Back to report</a></nav>'
+    return page(title, f'<div class="top"><div><h1>{E(title)}</h1><p class="sub">{sub}</p></div>{nav}</div>{body}<footer>{geo_note()}</footer>')
+
+
+def card(title, why, body):
+    return f'<section class="card"><h2>{title}</h2><p class="why">{why}</p>{body}</section>'
+
+
+def render_device(r, ip):
+    since, off, now = r["now"] - r["secs"], r["offset"], r["now"]
+    d = r["names"].get(ip) or {"name": "", "vendor": "", "mac": "", "first_seen": 0, "last_seen": 0}
+    with db() as conn:
+        dests = conn.execute("SELECT dst, SUM(bytes) b FROM flows WHERE src=? AND hour>=? GROUP BY dst ORDER BY b DESC", (ip, hour_of(since))).fetchall()
+        doms = conn.execute("SELECT domain, SUM(count) n FROM dns_daily WHERE client=? AND day>=? GROUP BY domain ORDER BY n DESC LIMIT 40",
+                            (ip, day_of(since, off))).fetchall()
+        blocked = conn.execute("SELECT domain, SUM(count) n FROM dns_blocked WHERE client=? AND hour>=? GROUP BY domain ORDER BY n DESC LIMIT 25",
+                               (ip, hour_of(since))).fetchall()
+        dns = conn.execute("""SELECT dst, SUM(1) n, MAX(ts) last FROM fw WHERE kind='dns_bypass' AND src=? AND ts>? GROUP BY dst ORDER BY n DESC""", (ip, since)).fetchall()
+    owners = {}
+    for x in dests:
+        o = owners.setdefault(owner_name(x["dst"]) or "Unknown owner", [0, 0, set()])
+        o[0] += x["b"] or 0
+        o[1] += 1
+        c = netinfo.ip_info(x["dst"])["country"]
+        if c:
+            o[2].add(c)
+    own = [[f"<b>{E(k)}</b>", fmt_bytes(v[0]), f"{v[1]:,}", E(", ".join(sorted(v[2])[:4]))]
+           for k, v in sorted(owners.items(), key=lambda kv: -kv[1][0])[:15]]
+    mac = d["mac"]
+    body = card("About this device", "The type is a guess based on who made its network chip.", facts([
+        ("What it is", E(netinfo.device_kind(d["vendor"], mac)) or "unknown"), ("Manufacturer", E(d["vendor"]) or "unknown"),
+        ("Address", E(ip)), ("Hardware address", E(mac) + (" (private: made up by the device, so the maker is hidden)" if mac and netinfo.is_private_mac(mac) else "")),
+        ("First seen", fmt_time(d["first_seen"], off) if d["first_seen"] else ""), ("Last seen", ago(d["last_seen"], now) if d["last_seen"] else ""),
+        ("Location", "In your home, on your network")]))
+    body += card("Companies it talks to", "Who owns the internet addresses this device exchanged data with. Hosting companies such as Amazon, Google, "
+                 "Cloudflare and Akamai carry traffic for thousands of other services.",
+                 table(["Owner", "Data", "Addresses", "Countries"], own, "No traffic totals for this device yet. These fill in once an hour."))
+    body += card("Biggest destinations", "Data sent and received.",
+                 table(["Address", "Owner", "Approximate location", "Data"], [[*net_cells(r, x["dst"]), fmt_bytes(x["b"])] for x in dests[:25]], "Nothing yet."))
+    body += card("Names it looked up", "The websites and services it asked for. Lookups that skip your firewall do not show here.",
+                 table(["Name", "Belongs to", "Times"], [[*dom_cells(r, x["domain"]), f'{x["n"]:,}'] for x in doms], "Nothing yet."))
+    body += card("Blocked ads and trackers", "What your ad blocking stopped on this device.",
+                 table(["Name", "Belongs to", "Times"], [[*dom_cells(r, x["domain"]), f'{x["n"]:,}'] for x in blocked], "Nothing blocked in this period."))
+    if dns:
+        body += card("Outside DNS servers", "This device sometimes asks these servers for names, which skips your ad blocking.",
+                     table(["Address", "Owner", "Approximate location", "Times", "Last"],
+                           [[*net_cells(r, x["dst"]), f'{x["n"]:,}', ago(x["last"], now)] for x in dns], ""))
+    title = dev_title(r, ip)
+    return detail_page(r, title, f'{E(ip) + ", " if title != ip else ""}{r["label"]}', body)
+
+
+def render_ip(r, ip):
+    since, now = r["now"] - r["secs"], r["now"]
+    i = netinfo.ip_info(ip)
+    with db() as conn:
+        used = conn.execute("SELECT src, SUM(bytes) b FROM flows WHERE dst=? AND hour>=? GROUP BY src ORDER BY b DESC LIMIT 25", (ip, hour_of(since))).fetchall()
+        fw = conn.execute("""SELECT kind, dport, proto, COUNT(*) n, MAX(ts) last FROM fw WHERE src=? AND ts>? AND kind IN ('wan_block','wan_pass','plex')
+                             GROUP BY kind, dport, proto ORDER BY n DESC LIMIT 25""", (ip, since)).fetchall()
+    what = {"wan_block": "Blocked", "wan_pass": "Let in", "plex": "Let in (Plex)"}
+    body = card("Who it belongs to", "The company that runs this address. For a person at home, that is their internet provider. "
+                "Locations are estimates: often the right country and region, less often the right city.", facts([
+                    ("Owner", E(i["owner"]) or "unknown"), ("Approximate location", E(netinfo.place(i)) or "unknown"),
+                    ("Name", E(r["rdns"].get(ip) or "")), ("Network number", f'AS{i["asn"]}' if i["asn"] else "")]))
+    body += card("Your devices that used it", "Data sent and received.",
+                 table(["Device", "Data"], [[dev_name(r, x["src"]), fmt_bytes(x["b"])] for x in used], "None in this period."))
+    body += card("What it tried from the internet", "Connections this address started toward your home.",
+                 table(["Result", "Service", "Times", "Last"], [[what[x["kind"]], port_desc(x["dport"], x["proto"]), f'{x["n"]:,}', ago(x["last"], now)] for x in fw],
+                       "None in this period."))
+    return detail_page(r, ip, f'{E(i["owner"]) or "Internet address"}, {r["label"]}', body)
+
+
+def render_domain(r, name):
+    """Returns None for a name this network never looked up, so the page cannot be used to look up arbitrary names."""
+    since, off = r["now"] - r["secs"], r["offset"]
+    with db() as conn:
+        if not conn.execute("SELECT 1 FROM dns_daily WHERE domain=? UNION SELECT 1 FROM dns_blocked WHERE domain=?", (name, name)).fetchone():
+            return None
+        ok = {x["client"]: x["n"] for x in conn.execute("SELECT client, SUM(count) n FROM dns_daily WHERE domain=? AND day>=? GROUP BY client", (name, day_of(since, off)))}
+        bl = {x["client"]: x["n"] for x in conn.execute("SELECT client, SUM(count) n FROM dns_blocked WHERE domain=? AND hour>=? GROUP BY client", (name, hour_of(since)))}
+    owner, use = netinfo.domain_info(name)
+    try:
+        ips = sorted({a[4][0] for a in socket.getaddrinfo(name, 443, type=socket.SOCK_STREAM)})
+    except (OSError, UnicodeError):
+        ips = []
+    servers = [ip for ip in ips if is_public(ip)][:8]
+    if servers:
+        where = table(["Address", "Owner", "Approximate location"], [net_cells(r, ip) for ip in servers], "")
+    elif ips:
+        where = '<p class="empty">Blocked by your ad blocking, or a home address, so there is no internet server to show.</p>'
+    else:
+        where = '<p class="empty">This name has no address right now.</p>'
+    body = card("Who it belongs to", "From a built-in list of well-known services.", facts([
+        ("Owner", E(owner) or "Not in the built-in list. The server owner below is the best clue."), ("Used for", E(use))]))
+    body += card("Where its servers are", "The company here is often a hosting company, not the owner of the name. The nearest server is usually picked, so this can change.", where)
+    rows = [[dev_name(r, c), f"{ok.get(c, 0):,}", f"{bl.get(c, 0):,}"] for c in sorted(ok.keys() | bl.keys(), key=lambda c: -(ok.get(c, 0) + bl.get(c, 0)))]
+    body += card("Your devices that asked for it", "How often each device looked it up.", table(["Device", "Allowed", "Blocked"], rows, "None in this period."))
+    return detail_page(r, name, f'{E(owner) or "Website or service"}, {r["label"]}', body)
 
 
 def render_setup(cfg, msg="", ok=False):
@@ -784,6 +1017,9 @@ def render_setup(cfg, msg="", ok=False):
 {field("plex_port_outside", "Plex outside port", hint="The port you set in Plex → Remote Access")}
 {field("wan_if", "WAN interface name", hint="For example em0. See Interfaces, Assignments in OPNsense")}
 {field("lan_if", "LAN interface name", hint="For example igc0. See Interfaces, Assignments in OPNsense")}
+<label for="names">Device names</label>
+<textarea id="names" name="names" spellcheck="false" placeholder="192.168.1.20 Office printer">{E(cfg.get("names", ""))}</textarea>
+<div class="muted">One per line: the address, a space, then the name you want to see. Best for devices whose address never changes.</div>
 <button type="submit">Save and test</button></form>{fp}<p><a href="/">Back to report</a></p>"""
     return page("Network Report settings", body)
 
@@ -817,9 +1053,22 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, "ok", "text/plain")
         if u.path == "/setup" or (u.path == "/" and not cfg["key"]):
             return self.send(200, render_setup(cfg))
-        if u.path == "/":
+        if u.path in ("/", "/device", "/ip", "/domain") and cfg["key"]:
             try:
-                return self.send(200, render_report(build_report(qs.get("period", ["24h"])[0])))
+                arg = lambda k: qs.get(k, [""])[0].strip()
+                r = build_report(arg("period"))
+                if u.path == "/":
+                    return self.send(200, render_report(r))
+                if u.path == "/domain":
+                    body = render_domain(r, arg("name").lower())
+                    if body:
+                        return self.send(200, body)
+                else:
+                    try:
+                        ip = str(ipaddress.ip_address(arg("ip" if u.path == "/device" else "addr")))
+                        return self.send(200, (render_device if u.path == "/device" else render_ip)(r, ip))
+                    except ValueError:
+                        pass
             except Exception as e:
                 traceback.print_exc()
                 return self.send(500, page("Error", f"<h1>Something went wrong</h1><p>{E(str(e))}</p>"))
@@ -828,8 +1077,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if urllib.parse.urlparse(self.path).path != "/setup":
             return self.send(404, "")
-        length = min(int(self.headers.get("Content-Length") or 0), 10000)
-        form = {k: v[0].strip() for k, v in urllib.parse.parse_qs(self.rfile.read(length).decode()).items()}
+        length = min(int(self.headers.get("Content-Length") or 0), 60000)
+        form = {k: v[0].strip() for k, v in urllib.parse.parse_qs(self.rfile.read(length).decode(), keep_blank_values=True).items()}
         cfg = load_config()
         new = dict(cfg)
         for k in ("url", "key", "plex_ip", "plex_port_outside", "wan_if", "lan_if"):
@@ -837,6 +1086,11 @@ class Handler(BaseHTTPRequestHandler):
                 new[k] = form[k]
         if form.get("secret"):
             new["secret"] = form["secret"]
+        if "names" in form:
+            new["names"] = form["names"].replace("\r\n", "\n")[:20000]
+            bad = parse_names(new["names"])[1]
+            if bad:
+                return self.send(200, render_setup(new, "These device name lines need an address, a space, then a name: " + "; ".join(bad[:5])))
         new["url"] = new["url"].rstrip("/")
         if not new["url"].startswith("https://"):
             return self.send(200, render_setup(new, "The OPNsense address must start with https://"))
@@ -862,6 +1116,7 @@ def main():
         if load_config()["key"] and not meta_get(conn, "first_run"):
             meta_set(conn, "first_run", int(time.time()))
     threading.Thread(target=collector_loop, daemon=True).start()
+    netinfo.start(GEO_DIR)
     print(f"Network Report listening on :{LISTEN_PORT}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", LISTEN_PORT), Handler).serve_forever()
 

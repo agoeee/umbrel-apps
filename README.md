@@ -8,9 +8,12 @@ A plain-English report of what an OPNsense firewall blocks and sees:
 
 - **Worth a look**: unexpected incoming connections, devices using risky ports, devices skipping the firewall's DNS (and its ad blocking), and new devices.
 - **Plex remote access**: every internet address that connected to Plex, how often, and how much data.
+- **Your devices**: what each one probably is, with a page showing the companies and countries it talks to.
 - **Blocked from the internet**: what scanners were looking for, and who knocked most.
 - **Ads & trackers blocked**: the top blocked domains, and which devices tried to reach them.
 - **What is leaving the house**: the busiest devices, where their data went, and what they looked up.
+
+Click any device, internet address or domain to see who it belongs to. Owner and approximate location come from the free [DB-IP Lite](https://db-ip.com) databases (CC BY 4.0), which the app downloads once a month (about 60 MB, 150 MB on disk). Lookups happen on the Umbrel, so the addresses you visit are not sent anywhere.
 
 It is read-only, keeps 30 days of history in the app's `data/state` folder, and is written in standard-library Python running on the official `python` Alpine image.
 
@@ -25,6 +28,8 @@ It is read-only, keeps 30 days of history in the app's `data/state` folder, and 
 3. Open the user, go to **API keys**, and click **+**. OPNsense downloads a small text file with `key=` and `secret=`. Keep it private.
 
 ### 2. Optional: device names
+
+The simplest way is to type names in the app's **Settings** page, one per line. To have the firewall supply them instead:
 
 For names like `nas` in place of `192.168.1.20`, add in OPNsense **Services → Unbound DNS → Query Forwarding**:
 domain `1.168.192.in-addr.arpa`, server `127.0.0.1`, port `53053`. This sends reverse lookups to Dnsmasq. Without it, devices show their manufacturer and address.
