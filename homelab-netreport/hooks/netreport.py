@@ -28,7 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import netinfo
 
-VERSION = "0.5.0"  # keep the same as version in umbrel-app.yml
+VERSION = "0.5.1"  # keep the same as version in umbrel-app.yml
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "netreport.sqlite")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
@@ -1066,6 +1066,15 @@ def render_trends(r):
             + "</div></section>")
 
 
+TOR_PORTS = {p for p, what in RISKY_OUTBOUND.items() if what == "the Tor network"}
+
+
+def umbrel_tor(r, x):
+    """umbrelOS always runs its own Tor helper, so Tor from the Umbrel is expected. From anything else it is not.
+    The Umbrel is known by its name, so this only works when the firewall or the names in Settings call it that."""
+    return x["dport"] in TOR_PORTS and "umbrel" in ((r["names"].get(x["src"]) or {}).get("name") or "").lower()
+
+
 def render_unnamed(r):
     now, off = r["now"], r["offset"]
     skips = {x["src"] for x in r["bypass"]}
@@ -1120,7 +1129,9 @@ def render_report(r):
 
     # summary tiles
     wt, dt = r["wan_total"], r["dns_tot"]
-    flags = len({x["src"] for x in r["bypass"]}) + len(r["risky"]) + len(r["other_in"]) + len(r["new_devs"])
+    tor = [x for x in r["risky"] if umbrel_tor(r, x)]
+    risky = [x for x in r["risky"] if not umbrel_tor(r, x)]
+    flags = len({x["src"] for x in r["bypass"]}) + len(risky) + len(r["other_in"]) + len(r["new_devs"])
     out.append('<div class="tiles">'
                f'<div class="tile"><div class="n">{wt["n"]:,}</div><div class="t">attempts from the internet blocked, from {wt["s"]:,} addresses</div></div>'
                f'<div class="tile"><div class="n">{dt["b"]:,}</div><div class="t">ad &amp; tracker lookups blocked, out of {dt["t"]:,} lookups</div></div>'
@@ -1135,7 +1146,7 @@ def render_report(r):
     for x in r["other_in"]:
         items.append(f'<div class="flag"><b>Something other than Plex was let in from the internet:</b> {net_inline(r, x["src"])} → {E(x["dst"])} port {x["dport"]} '
                      f'({x["n"]} times, last {ago(x["last"], now)}). Rule: {E(x["label"] or "unknown")}. If you did not set up a port forward for this, look at it in OPNsense.</div>')
-    for x in r["risky"]:
+    for x in risky:
         items.append(f'<div class="flag">{dev_name(r, x["src"])} connected to {net_inline(r, x["dst"])} on port {x["dport"]}: {E(RISKY_OUTBOUND.get(x["dport"], ""))}. '
                      f'{x["n"]} times, last {ago(x["last"], now)}. Unusual for a home device; worth checking what it is doing.</div>')
     by_src = {}
@@ -1151,6 +1162,10 @@ def render_report(r):
                      f'<span class="muted">({E(d["mac"])}, first seen {fmt_time(d["first_seen"], off)})</span>. If you do not recognize it, check your Wi-Fi password.</div>')
     if not items:
         items.append('<div class="okmsg">Nothing unusual found: no unexpected incoming connections, no risky outgoing connections, and no new devices.</div>')
+    for src in dict.fromkeys(x["src"] for x in tor):
+        xs = [x for x in tor if x["src"] == src]
+        items.append(f'<div class="okmsg">{dev_name(r, src)} used <b>Umbrel\'s built-in Tor</b>: {len({x["dst"] for x in xs}):,} Tor servers, last {ago(max(x["last"] for x in xs), now)}. '
+                     'Expected: umbrelOS runs this itself, for apps that can use it. Not counted as something to look at.</div>')
     out.append('<section class="card"><h2>Worth a look</h2><p class="why">Things that are not necessarily bad, but are unusual for a home network.</p>' + "".join(items) + "</section>")
 
     out.append(render_unnamed(r))
