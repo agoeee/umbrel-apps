@@ -28,7 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import netinfo
 
-VERSION = "0.5.1"  # keep the same as version in umbrel-app.yml
+VERSION = "0.6.0"  # keep the same as version in umbrel-app.yml
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "netreport.sqlite")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
@@ -156,6 +156,7 @@ CREATE TABLE IF NOT EXISTS devices (mac TEXT PRIMARY KEY, ip TEXT, name TEXT, ve
 CREATE TABLE IF NOT EXISTS rdns (ip TEXT PRIMARY KEY, name TEXT, ts INT);
 CREATE TABLE IF NOT EXISTS plays (id INTEGER PRIMARY KEY, ts INT, user TEXT, ip TEXT, player TEXT, platform TEXT);
 CREATE INDEX IF NOT EXISTS plays_ip ON plays(ip);
+CREATE TABLE IF NOT EXISTS cleared (item TEXT PRIMARY KEY, seen INT, ts INT);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 """
 
@@ -582,6 +583,7 @@ def prune(conn, now):
     for t, col in (("dns_blocked", "hour"), ("dns_daily", "day"), ("dns_client", "hour"), ("flows", "hour")):
         conn.execute(f"DELETE FROM {t} WHERE {col}<?", (cut,))
     conn.execute("DELETE FROM rdns WHERE ts<?", (cut,))
+    conn.execute("DELETE FROM cleared WHERE seen<?", (cut,))
     conn.execute("DELETE FROM plays WHERE ts<?", (now - PLAY_DAYS * 86400,))
 
 
@@ -714,8 +716,11 @@ def build_report(period):
                 m["away"].add(x["ip"])
             else:
                 m["home"] += x["n"]
-        other_in = q("""SELECT src, dst, dport, proto, label, COUNT(*) n, MAX(ts) last FROM fw WHERE kind='wan_pass' AND ts>?
-                        GROUP BY src, dst, dport ORDER BY n DESC LIMIT 20""", since)
+        # "Worth a look" counts only what happened after an item was cleared, so one that happens again comes back.
+        cleared = {x["item"]: x for x in q("SELECT * FROM cleared WHERE seen>? ORDER BY ts DESC, item", since)}
+        after = lambda item: f"ts > COALESCE((SELECT seen FROM cleared WHERE item={item}), 0)"
+        other_in = q(f"""SELECT src, dst, dport, proto, label, COUNT(*) n, MAX(ts) last FROM fw WHERE kind='wan_pass' AND ts>?
+                        AND {after("'in|'||src||'|'||dst||'|'||dport")} GROUP BY src, dst, dport ORDER BY n DESC LIMIT 20""", since)
 
         dns_tot = q("SELECT COALESCE(SUM(total),0) t, COALESCE(SUM(blocked),0) b FROM dns_client WHERE hour>=?", hour_of(since))[0]
         top_blocked = q("""SELECT domain, SUM(count) n, COUNT(DISTINCT client) c FROM dns_blocked WHERE hour>=?
@@ -743,13 +748,16 @@ def build_report(period):
             if len(top_domains[r["client"]]) < 3:
                 top_domains[r["client"]].append(r["domain"])
 
-        bypass = q("""SELECT src, dst, dport, COUNT(*) n, MAX(ts) last FROM fw WHERE kind='dns_bypass' AND ts>?
-                      GROUP BY src, dst, dport ORDER BY n DESC LIMIT 15""", since)
-        risky = q("""SELECT src, dst, dport, COUNT(*) n, MAX(ts) last FROM fw WHERE kind='lan_risky' AND ts>?
-                     GROUP BY src, dst, dport ORDER BY n DESC LIMIT 15""", since)
+        bypass = q(f"""SELECT src, dst, dport, COUNT(*) n, MAX(ts) last FROM fw WHERE kind='dns_bypass' AND ts>?
+                      AND {after("'dns|'||src")} GROUP BY src, dst, dport ORDER BY n DESC LIMIT 15""", since)
+        risky = q(f"""SELECT src, dst, dport, COUNT(*) n, MAX(ts) last FROM fw WHERE kind='lan_risky' AND ts>?
+                     AND {after("'out|'||src||'|'||dst||'|'||dport")} GROUP BY src, dst, dport ORDER BY n DESC LIMIT 15""", since)
+        # Which devices did these at all, cleared or not: device -> last time
+        skipped_dns = {x["src"]: x["last"] for x in q("SELECT src, MAX(ts) last FROM fw WHERE kind='dns_bypass' AND ts>? GROUP BY src", since)}
+        used_risky = {x["src"] for x in q("SELECT DISTINCT src FROM fw WHERE kind='lan_risky' AND ts>?", since)}
         new_devs = q("""SELECT * FROM devices WHERE first_seen>? AND reserved=0 ORDER BY first_seen DESC""",
                      max(since, to_int(meta_get(conn, "first_run", now)) + 3600))
-        new_devs = [d for d in new_devs if not (d["mac"] in labels or d["ip"] in labels)]  # naming one means you know it
+        new_devs = [d for d in new_devs if f'new|{d["mac"]}' not in cleared and not (d["mac"] in labels or d["ip"] in labels)]  # naming one means you know it
         first_run = to_int(meta_get(conn, "first_run", now))
         for d in unnamed:
             # Traffic is known by address. If another device has this address now, it is not this one's traffic.
@@ -776,7 +784,7 @@ def build_report(period):
                 plex_visitors=plex_visitors, plex_bytes=plex_bytes, who=who, people=people, other_in=other_in, dns_tot=dns_tot,
                 top_blocked=top_blocked, blocked_by_dev=blocked_by_dev, dev_top_blocked=dev_top_blocked,
                 out_by_dev=out_by_dev, out_dest=out_dest, top_domains=top_domains, bypass=bypass, risky=risky,
-                new_devs=new_devs, first_run=first_run, unnamed=unnamed)
+                new_devs=new_devs, cleared=cleared, skipped_dns=skipped_dns, used_risky=used_risky, first_run=first_run, unnamed=unnamed)
 
 
 def by_country(rows):
@@ -938,6 +946,8 @@ h3{font-size:15px;margin:16px 0 4px}
 td{border-bottom:1px solid var(--line);padding:8px;vertical-align:top}td.num,th.num{text-align:right;white-space:nowrap}
 .muted{color:var(--muted);font-size:13px}.empty{color:var(--muted);font-style:italic}
 .flag{border-left:4px solid var(--warn);padding:8px 12px;margin:8px 0;background:color-mix(in srgb,var(--warn) 8%,transparent);border-radius:6px}
+.flag{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}.flag>div{min-width:0;overflow-wrap:anywhere}.flag.off{border-color:var(--line);background:none}
+.clear{flex:none}.clear button{margin:0;padding:5px 12px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-size:13px}.card>.clear{text-align:right;margin:8px 12px}
 .okmsg{border-left:4px solid var(--ok);padding:8px 12px;margin:8px 0;background:color-mix(in srgb,var(--ok) 8%,transparent);border-radius:6px}
 .charts{overflow:visible}.pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:4px 32px}.chart{margin:14px 0 6px;min-width:0}.chart h3{margin:0}.chart .why{margin:0 0 8px;font-size:13px}
 .s1{background:var(--s1)}.s2{background:var(--s2)}.key{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px}
@@ -1077,8 +1087,7 @@ def umbrel_tor(r, x):
 
 def render_unnamed(r):
     now, off = r["now"], r["offset"]
-    skips = {x["src"] for x in r["bypass"]}
-    risky = {x["src"] for x in r["risky"]}
+    skips, risky = r["skipped_dns"], r["used_risky"]
     rows = []
     for d in r["unnamed"]:
         ip, mac = d["ip"], d["mac"]
@@ -1112,6 +1121,28 @@ def render_unnamed(r):
                     "Every device seen in this period has a name.") + "</section>")
 
 
+ITEM = re.compile(r"(\d{1,12})\|((?:in|out)\|[0-9a-f:.]+\|[0-9a-f:.]+\|\d{1,5}|dns\|[0-9a-f:.]+|new\|[0-9a-f:]{17})")
+
+
+def clear_form(r, action, items, text):
+    """items is [(name in the cleared table, time of the last event it covers)]."""
+    hidden = "".join(f'<input type="hidden" name="item" value="{seen}|{E(item)}">' for item, seen in items)
+    return (f'<form method="post" action="/{action}" class="clear"><input type="hidden" name="period" value="{r["period"]}">'
+            f'{hidden}<button type="submit">{text}</button></form>')
+
+
+def cleared_text(r, item):
+    kind, *a = item.split("|")
+    if kind == "in":
+        return f"Let in from the internet: {net_inline(r, a[0])} → {E(a[1])} port {a[2]}"
+    if kind == "out":
+        return f"{dev_name(r, a[0])} connected to {net_inline(r, a[1])} on port {a[2]}"
+    if kind == "dns":
+        return f"{dev_name(r, a[0])} asked an outside DNS server"
+    ip = next((ip for ip, d in r["names"].items() if d["mac"] == a[0]), "")
+    return "New device joined: " + (f'{dev_name(r, ip)} <span class="muted">({E(a[0])})</span>' if ip else E(a[0]))
+
+
 def render_report(r):
     cfg, now, off = r["cfg"], r["now"], r["offset"]
     nav = "".join(f'<a href="?period={k}" class="{"on" if k == r["period"] else ""}">{k}</a>' for k in PERIODS)
@@ -1142,31 +1173,48 @@ def render_report(r):
     out.append(render_trends(r))
 
     # worth a look
-    items = []
+    items, shown = [], []
+
+    def flag(item, seen, text):
+        shown.append((item, seen))
+        if item in r["cleared"]:
+            text += f' <b>Happened again since you cleared it {ago(r["cleared"][item]["ts"], now)}.</b>'
+        items.append(f'<div class="flag"><div>{text}</div>{clear_form(r, "clear", [(item, seen)], "Clear")}</div>')
+
     for x in r["other_in"]:
-        items.append(f'<div class="flag"><b>Something other than Plex was let in from the internet:</b> {net_inline(r, x["src"])} → {E(x["dst"])} port {x["dport"]} '
-                     f'({x["n"]} times, last {ago(x["last"], now)}). Rule: {E(x["label"] or "unknown")}. If you did not set up a port forward for this, look at it in OPNsense.</div>')
+        flag(f'in|{x["src"]}|{x["dst"]}|{x["dport"]}', x["last"], f'<b>Something other than Plex was let in from the internet:</b> {net_inline(r, x["src"])} → {E(x["dst"])} port {x["dport"]} '
+                     f'({x["n"]} times, last {ago(x["last"], now)}). Rule: {E(x["label"] or "unknown")}. If you did not set up a port forward for this, look at it in OPNsense.')
     for x in risky:
-        items.append(f'<div class="flag">{dev_name(r, x["src"])} connected to {net_inline(r, x["dst"])} on port {x["dport"]}: {E(RISKY_OUTBOUND.get(x["dport"], ""))}. '
-                     f'{x["n"]} times, last {ago(x["last"], now)}. Unusual for a home device; worth checking what it is doing.</div>')
+        flag(f'out|{x["src"]}|{x["dst"]}|{x["dport"]}', x["last"], f'{dev_name(r, x["src"])} connected to {net_inline(r, x["dst"])} on port {x["dport"]}: {E(RISKY_OUTBOUND.get(x["dport"], ""))}. '
+                     f'{x["n"]} times, last {ago(x["last"], now)}. Unusual for a home device; worth checking what it is doing.')
     by_src = {}
     for x in r["bypass"]:
         by_src.setdefault(x["src"], []).append(x)
     for src, xs in by_src.items():
         servers = ", ".join(f"{owner_name(ip)} {ip}".strip() for ip in sorted({x["dst"] for x in xs}))
-        items.append(f'<div class="flag">{dev_name(r, src)} asked an outside DNS server ({E(servers)}) instead of your firewall. '
+        flag(f"dns|{src}", r["skipped_dns"][src], f'{dev_name(r, src)} asked an outside DNS server ({E(servers)}) instead of your firewall. '
                      f'Those lookups skip your ad blocking. {sum(x["n"] for x in xs):,} times, last {ago(max(x["last"] for x in xs), now)}. '
-                     'Usually harmless: common for TVs, streaming boxes and servers.</div>')
+                     'Usually harmless: common for TVs, streaming boxes and servers.')
     for d in r["new_devs"]:
-        items.append(f'<div class="flag">New device joined: {dev_name(r, d["ip"])} '
-                     f'<span class="muted">({E(d["mac"])}, first seen {fmt_time(d["first_seen"], off)})</span>. If you do not recognize it, check your Wi-Fi password.</div>')
-    if not items:
+        flag(f'new|{d["mac"]}', d["first_seen"], f'New device joined: {dev_name(r, d["ip"])} '
+                     f'<span class="muted">({E(d["mac"])}, first seen {fmt_time(d["first_seen"], off)})</span>. If you do not recognize it, check your Wi-Fi password.')
+    gone = [x for k, x in r["cleared"].items() if k not in dict(shown)]
+    if len(shown) > 1:
+        items.append(clear_form(r, "clear", shown, "Clear all"))
+    if not items and gone:
+        items.append('<div class="okmsg">Nothing new since you cleared this list.</div>')
+    elif not items:
         items.append('<div class="okmsg">Nothing unusual found: no unexpected incoming connections, no risky outgoing connections, and no new devices.</div>')
     for src in dict.fromkeys(x["src"] for x in tor):
         xs = [x for x in tor if x["src"] == src]
         items.append(f'<div class="okmsg">{dev_name(r, src)} used <b>Umbrel\'s built-in Tor</b>: {len({x["dst"] for x in xs}):,} Tor servers, last {ago(max(x["last"] for x in xs), now)}. '
                      'Expected: umbrelOS runs this itself, for apps that can use it. Not counted as something to look at.</div>')
-    out.append('<section class="card"><h2>Worth a look</h2><p class="why">Things that are not necessarily bad, but are unusual for a home network.</p>' + "".join(items) + "</section>")
+    if gone:
+        items.append('<details><summary>Show cleared items</summary>' + "".join(
+            f'<div class="flag off"><div>{cleared_text(r, x["item"])} <span class="muted">(last {ago(x["seen"], now)}, cleared {ago(x["ts"], now)})</span></div>'
+            f'{clear_form(r, "restore", [(x["item"], x["seen"])], "Put back")}</div>' for x in gone) + "</details>")
+    out.append('<section class="card" id="look"><h2>Worth a look</h2><p class="why">Things that are not necessarily bad, but are unusual for a home network. '
+               'Clear one once you have checked it. It comes back only if it happens again.</p>' + "".join(items) + "</section>")
 
     out.append(render_unnamed(r))
 
@@ -1500,10 +1548,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send(404, page("Not found", "<h1>Not found</h1>"))
 
     def do_POST(self):
-        if urllib.parse.urlparse(self.path).path != "/setup":
+        path = urllib.parse.urlparse(self.path).path
+        if path not in ("/setup", "/clear", "/restore"):
             return self.send(404, "")
         length = min(int(self.headers.get("Content-Length") or 0), 60000)
-        form = {k: v[0].strip() for k, v in urllib.parse.parse_qs(self.rfile.read(length).decode(), keep_blank_values=True).items()}
+        fields = urllib.parse.parse_qs(self.rfile.read(length).decode(), keep_blank_values=True)
+        if path != "/setup":
+            return self.clear(path, fields)
+        form = {k: v[0].strip() for k, v in fields.items()}
         cfg = load_config()
         new = dict(cfg)
         for k in ("url", "key", "plex_ip", "plex_port_outside", "wan_if", "lan_if"):
@@ -1552,6 +1604,20 @@ class Handler(BaseHTTPRequestHandler):
                 meta_set(conn, "first_run", int(time.time()))
         threading.Thread(target=collect_once, daemon=True).start()
         self.send(303, "", extra={"Location": "/"})
+
+    def clear(self, path, fields):
+        """Hide "Worth a look" items, or put them back. Only the marks change; the history stays."""
+        now = int(time.time())
+        found = [m.groups() for m in map(ITEM.fullmatch, fields.get("item", [])) if m]
+        with db() as conn:
+            for seen, item in found:
+                if path == "/clear":
+                    conn.execute("""INSERT INTO cleared(item, seen, ts) VALUES (?,?,?)
+                                    ON CONFLICT(item) DO UPDATE SET seen=MAX(seen, excluded.seen), ts=excluded.ts""", (item, int(seen), now))
+                else:
+                    conn.execute("DELETE FROM cleared WHERE item=?", (item,))
+        period = fields.get("period", [""])[0]
+        self.send(303, "", extra={"Location": f"/?period={period if period in PERIODS else '24h'}#look"})
 
 
 def main():

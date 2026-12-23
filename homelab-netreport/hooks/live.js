@@ -2,7 +2,7 @@
 // keeping the scroll position and anything the reader has opened. The only script the app has.
 (function () {
   "use strict";
-  var EVERY = 60000, last = Date.now(), busy = false;
+  var EVERY = 60000, last = Date.now(), busy = false, clears = 0;
 
   function text(el) { return el ? el.textContent.trim() : ""; }
 
@@ -61,23 +61,40 @@
     if (note) note.hidden = !on;
   }
 
+  // Get a report and put it on the page. Dropped if something was cleared while it was on its way, as it is then out of date.
+  async function load(url, options) {
+    var at = clears;
+    var answer = await fetch(url, Object.assign({ cache: "no-store", credentials: "same-origin" }, options));
+    var page = new DOMParser().parseFromString(await answer.text(), "text/html");
+    var next = page.querySelector("main[data-live]");
+    if (!answer.ok || !next) throw new Error("not a report");  // for example, Umbrel wants a new login
+    if (at !== clears) return;
+    swap(document.adoptNode(next));
+    last = Date.now();
+    stale(false);
+  }
+
   async function update() {
     // Wait while the page is hidden, a chart's numbers are being read, or text is being selected.
     if (busy || document.hidden || document.querySelector(".col:hover") || String(window.getSelection())) return;
     busy = true;
     try {
-      var answer = await fetch(location.href, { cache: "no-store", credentials: "same-origin" });
-      var page = new DOMParser().parseFromString(await answer.text(), "text/html");
-      var next = page.querySelector("main[data-live]");
-      if (!answer.ok || !next) throw new Error("not a report");  // for example, Umbrel wants a new login
-      swap(document.adoptNode(next));
-      last = Date.now();
-      stale(false);
+      await load(location.href);
     } catch (e) {
       stale(true);
     }
     busy = false;
   }
+
+  // Clear and Put back: without this script they reload the page; with it the page stays where it is.
+  document.addEventListener("submit", function (e) {
+    var form = e.target;
+    if (!form.matches("form.clear")) return;
+    e.preventDefault();
+    form.querySelector("button").disabled = true;
+    clears++;
+    load(form.action, { method: "POST", body: new URLSearchParams(new FormData(form)) }).catch(function () { form.submit(); });
+  });
 
   document.documentElement.style.overflowAnchor = "none";  // swap() does this job; both at once would move the page twice
   setInterval(function () { if (Date.now() - last >= EVERY - 500) update(); }, 5000);
