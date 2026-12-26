@@ -28,7 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import netinfo
 
-VERSION = "0.6.0"  # keep the same as version in umbrel-app.yml
+VERSION = "0.7.0"  # keep the same as version in umbrel-app.yml
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "netreport.sqlite")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
@@ -37,6 +37,7 @@ LIVE_JS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live.js")
 LISTEN_PORT = int(os.environ.get("PORT", "8080"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 KEEP_DAYS = 60
+MOST_ROWS = 200  # the longest a "top" table gets; the page shows the first few and a button for the rest
 PLAY_DAYS = 365  # Plex plays are kept longer, so someone who rarely watches is still recognized
 
 DEFAULT_CONFIG = {
@@ -693,9 +694,9 @@ def build_report(period):
 
         wan_total = q("SELECT COUNT(*) n, COUNT(DISTINCT src) s FROM fw WHERE kind='wan_block' AND ts>?", since)[0]
         top_ports = q("""SELECT dport, GROUP_CONCAT(DISTINCT proto) proto, COUNT(*) n, COUNT(DISTINCT src) s FROM fw
-                         WHERE kind='wan_block' AND ts>? GROUP BY dport ORDER BY n DESC LIMIT 10""", since)
+                         WHERE kind='wan_block' AND ts>? GROUP BY dport ORDER BY n DESC LIMIT ?""", since, MOST_ROWS)
         top_sources = q("""SELECT src, COUNT(*) n, COUNT(DISTINCT dport) p, MIN(ts) first, MAX(ts) last FROM fw
-                           WHERE kind='wan_block' AND ts>? GROUP BY src ORDER BY n DESC LIMIT 10""", since)
+                           WHERE kind='wan_block' AND ts>? GROUP BY src ORDER BY n DESC LIMIT ?""", since, MOST_ROWS)
 
         plex_visitors = q("""SELECT src, COUNT(*) n, MIN(ts) first, MAX(ts) last FROM fw WHERE kind='plex' AND ts>?
                              GROUP BY src ORDER BY last DESC""", since)
@@ -724,9 +725,9 @@ def build_report(period):
 
         dns_tot = q("SELECT COALESCE(SUM(total),0) t, COALESCE(SUM(blocked),0) b FROM dns_client WHERE hour>=?", hour_of(since))[0]
         top_blocked = q("""SELECT domain, SUM(count) n, COUNT(DISTINCT client) c FROM dns_blocked WHERE hour>=?
-                           GROUP BY domain ORDER BY n DESC LIMIT 12""", hour_of(since))
+                           GROUP BY domain ORDER BY n DESC LIMIT ?""", hour_of(since), MOST_ROWS)
         blocked_by_dev = q("""SELECT client, SUM(blocked) b, SUM(total) t FROM dns_client WHERE hour>=?
-                              GROUP BY client HAVING b>0 ORDER BY b DESC LIMIT 12""", hour_of(since))
+                              GROUP BY client HAVING b>0 ORDER BY b DESC LIMIT ?""", hour_of(since), MOST_ROWS)
         dev_top_blocked = {}
         for r in q("""SELECT client, domain, SUM(count) n FROM dns_blocked WHERE hour>=? GROUP BY client, domain
                       ORDER BY n DESC""", hour_of(since)):
@@ -735,7 +736,7 @@ def build_report(period):
                 dev_top_blocked[r["client"]].append(r["domain"])
 
         out_by_dev = q("""SELECT src, SUM(bytes) b, COUNT(DISTINCT dst) d FROM flows WHERE hour>=?
-                          GROUP BY src ORDER BY b DESC LIMIT 15""", hour_of(since))
+                          GROUP BY src ORDER BY b DESC LIMIT ?""", hour_of(since), MOST_ROWS)
         out_dest = {}
         for r in q("SELECT src, dst, SUM(bytes) b FROM flows WHERE hour>=? GROUP BY src, dst ORDER BY b DESC", hour_of(since)):
             out_dest.setdefault(r["src"], [])
@@ -870,8 +871,8 @@ def net_name(r, ip):
 def net_cells(r, ip):
     """Address, owner and location, as three table cells."""
     i = netinfo.ip_info(ip)
-    unknown = '<span class="muted">unknown</span>'
-    return [net_name(r, ip), E(i["owner"]) or unknown, E(netinfo.place(i)) or unknown]
+    where = netinfo.place(i)
+    return [net_name(r, ip), named(i["owner"]), Cell(E(where), where, i["country"]) if where else UNKNOWN]
 
 
 def net_inline(r, ip):
@@ -904,7 +905,7 @@ def who_cell(r, ip):
 def dom_cells(r, name):
     owner, use = netinfo.domain_info(name)
     who = f'{E(owner)}<br><span class="muted">{E(use)}</span>' if owner else '<span class="muted">not in the built-in list; open it for more</span>'
-    return [link("/domain", r["period"], f"<b>{E(name)}</b>", name=name), who]
+    return [link("/domain", r["period"], f"<b>{E(name)}</b>", name=name), Cell(who, owner, owner or "Not in the list")]
 
 
 def dom_inline(r, names):
@@ -915,6 +916,11 @@ def dom_inline(r, names):
     return "<br>".join(out)
 
 
+def port_cell(port, proto=""):
+    p = PORTS.get(int(port or 0))
+    return Cell(port_desc(port, proto), p[0] if p else f"Port {port}")
+
+
 def port_desc(port, proto=""):
     p = PORTS.get(int(port or 0))
     if p:
@@ -922,19 +928,75 @@ def port_desc(port, proto=""):
     return f"<b>Port {E(str(port))}</b> {E(proto)}<br><span class='muted'>not a well-known service; usually random scanning</span>"
 
 
-def table(headers, rows, empty):
+class Cell(str):
+    """Table cell HTML that knows how to be sorted (value) and which drop-down filter choice it belongs to (pick).
+    An empty value always sorts last."""
+    def __new__(cls, text, value=None, pick=None, right=False):
+        self = super().__new__(cls, text)
+        self.value, self.pick, self.right = value, pick, right
+        return self
+
+
+class Col(str):
+    """Table heading. pick names a drop-down filter for the column; sort=False is for columns with no useful order."""
+    def __new__(cls, text, pick="", sort=True):
+        self = super().__new__(cls, text)
+        self.pick, self.sort = pick, sort
+        return self
+
+
+UNKNOWN = Cell('<span class="muted">unknown</span>', "", "Unknown")
+
+
+def named(text):
+    """A cell with plain text that is also its filter choice."""
+    return Cell(E(text), text, text) if text else UNKNOWN
+
+
+def num(n):
+    return Cell(f"{n:,}", n, right=True)
+
+
+def size(n):
+    return Cell(fmt_bytes(n) if n else '<span class="muted">-</span>', n or 0, right=True)
+
+
+def since_cell(ts, now):
+    return Cell(ago(ts, now), ts)
+
+
+def table(headers, rows, empty, tools=True):
+    """live.js adds sorting to every table, and a search box and filters to the longer ones unless tools is False."""
     if not rows:
         return f'<p class="empty">{empty}</p>'
-    th = "".join(f"<th>{h}</th>" for h in headers)
-    trs = "".join("<tr>" + "".join(f"<td>{c}</td>" for c in row) + "</tr>" for row in rows)
-    return f"<table><thead><tr>{th}</tr></thead><tbody>{trs}</tbody></table>"
+    th = ""
+    for i, h in enumerate(headers):
+        first = rows[0][i]
+        attrs = ' class="num"' if getattr(first, "right", False) else ""
+        attrs += ' data-n' if isinstance(getattr(first, "value", None), (int, float)) else ""
+        attrs += f' data-pick="{E(h.pick)}"' if getattr(h, "pick", "") else ""
+        attrs += ' data-nosort' if not h or not getattr(h, "sort", True) else ""
+        th += f"<th{attrs}>{h}</th>"
+
+    def td(h, c):
+        attrs = ' class="num"' if getattr(c, "right", False) else ""
+        attrs += f' data-label="{E(h)}"' if h else ""
+        for name in ("value", "pick"):
+            v = getattr(c, name, None)
+            attrs += f' data-{name}="{E(str(v))}"' if v is not None else ""
+        return f"<td{attrs}>{c}</td>"
+
+    trs = "".join("<tr>" + "".join(td(h, c) for h, c in zip(headers, row)) + "</tr>" for row in rows)
+    kind = "" if tools else " data-plain"
+    kind += " data-capped" if len(rows) >= MOST_ROWS else ""
+    return f'<div class="tbl"><table{kind}><thead><tr>{th}</tr></thead><tbody>{trs}</tbody></table></div>'
 
 
 CSS = """
 :root{--bg:#f6f7f9;--card:#fff;--ink:#1c2430;--muted:#6b7684;--line:#e5e8ec;--accent:#2f6fde;--warn:#b55d00;--ok:#1f8a4c;--s1:#257de0;--s2:#f47230}
 @media (prefers-color-scheme:dark){:root{--bg:#11151b;--card:#1a2029;--ink:#e6e9ee;--muted:#93a0b0;--line:#2a323d;--accent:#6c9cff;--warn:#f0a34a;--ok:#4cc47f;--s1:#338ced;--s2:#e76624}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
-main{max-width:1000px;margin:0 auto;padding:24px 16px 60px}h1{font-size:24px;margin:0}h2{font-size:19px;margin:0 0 4px}
+main{max-width:1240px;margin:0 auto;padding:24px 16px 60px}h1{font-size:24px;margin:0}h2{font-size:19px;margin:0 0 4px}
 .sub{color:var(--muted);margin:2px 0 0}.top{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap;margin-bottom:18px}
 nav a{padding:6px 12px;border:1px solid var(--line);border-radius:8px;color:var(--ink);text-decoration:none;margin-left:4px;background:var(--card)}
 nav a.on{background:var(--accent);border-color:var(--accent);color:#fff}
@@ -942,8 +1004,17 @@ nav a.on{background:var(--accent);border-color:var(--accent);color:#fff}
 h3{font-size:15px;margin:16px 0 4px}
 .why{color:var(--muted);margin:0 0 12px}.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
 .tile{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}.tile .n{font-size:28px;font-weight:700}
-.tile .t{color:var(--muted)}table{width:100%;border-collapse:collapse;font-size:14px}th{text-align:left;color:var(--muted);font-weight:600;border-bottom:1px solid var(--line);padding:6px 8px}
-td{border-bottom:1px solid var(--line);padding:8px;vertical-align:top}td.num,th.num{text-align:right;white-space:nowrap}
+.tile .t{color:var(--muted)}
+.tbl{border:1px solid var(--line);border-radius:10px;overflow-x:auto;margin:8px 0}
+table{width:100%;border-collapse:collapse;font-size:14px}th{text-align:left;color:var(--muted);font-size:13px;font-weight:600;background:var(--bg);border-bottom:1px solid var(--line);padding:8px 10px;white-space:nowrap}
+td{border-bottom:1px solid var(--line);padding:10px;vertical-align:top}tbody tr:last-child td,tbody tr.end td{border-bottom:0}tbody tr:hover{background:color-mix(in srgb,var(--accent) 6%,transparent)}
+td.num,th.num{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+th button{all:unset;cursor:pointer;display:inline-flex;gap:5px;align-items:center;border-radius:4px}th button:hover,th[aria-sort] button{color:var(--ink)}th button:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+th button::after{content:"\\2195";opacity:.4;font-size:12px}th[aria-sort=ascending] button::after{content:"\\2191";opacity:1;color:var(--accent)}th[aria-sort=descending] button::after{content:"\\2193";opacity:1;color:var(--accent)}
+.tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:12px 0 8px}.tools input,.tools select{width:auto;min-width:0;height:36px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font:14px system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+.tools input{flex:1 1 180px;max-width:300px}.tools select{max-width:190px;cursor:pointer}.tools .on{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.tools button,.more{margin:0;padding:0 12px;height:36px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-size:14px}.tools .bysort{display:none}.count{color:var(--muted);font-size:13px;margin-left:auto}
+.more{display:block;width:100%;color:var(--accent);margin:0 0 12px}.none{padding:18px 12px;margin:0;text-align:center}
 .muted{color:var(--muted);font-size:13px}.empty{color:var(--muted);font-style:italic}
 .flag{border-left:4px solid var(--warn);padding:8px 12px;margin:8px 0;background:color-mix(in srgb,var(--warn) 8%,transparent);border-radius:6px}
 .flag{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}.flag>div{min-width:0;overflow-wrap:anywhere}.flag.off{border-color:var(--line);background:none}
@@ -963,6 +1034,15 @@ td{border-bottom:1px solid var(--line);padding:8px;vertical-align:top}td.num,th.
 details summary{cursor:pointer;color:var(--muted);font-size:13px}details table{margin-top:6px}
 .hbars{display:grid;grid-template-columns:minmax(0,38%) 1fr;gap:7px 12px;align-items:center;margin:8px 0 18px;font-size:14px}.hl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hb{display:flex;align-items:center;gap:8px}.hb i{height:14px;min-width:2px;border-radius:0 4px 4px 0}.hb span{white-space:nowrap}
+@media (max-width:640px){
+.card{padding:16px 14px}.tools input{flex:1 1 100%;max-width:none}.tools input,.tools select{height:42px;font-size:16px}.tools select{flex:1 1 40%;max-width:none}.tools button{height:42px}.tools .bysort{display:block}.count{margin:0;flex-basis:100%}.more{height:44px}
+.tbl:not(details .tbl){border:0;overflow:visible}
+.tbl:not(details .tbl) :is(table,tbody){display:block}.tbl:not(details .tbl) thead{display:none}
+.tbl:not(details .tbl) tr{display:grid;grid-template-columns:1fr 1fr;gap:10px 14px;border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin:0 0 10px;background:var(--bg)}
+.tbl:not(details .tbl) td{display:block;border:0;padding:0;text-align:left;white-space:normal;min-width:0;overflow-wrap:anywhere}
+.tbl:not(details .tbl) td:first-child{grid-column:1/-1;font-size:15px}
+.tbl:not(details .tbl) td:not(:first-child)[data-label]::before{content:attr(data-label);display:block;color:var(--muted);font-size:12px}
+.tbl:not(details .tbl) .fact{white-space:normal}}
 @media (max-width:480px){.col>em.alt{display:none}}
 @media (forced-colors:active){.s1,.s2{forced-color-adjust:none}}
 .err{border:1px solid var(--warn);color:var(--warn);border-radius:8px;padding:10px 14px;margin:12px 0}
@@ -1041,13 +1121,13 @@ def time_chart(r, title, why, starts, series, fmt=lambda n: f"{n:,}", tick=short
         label = f'<em{" class=alt" if (n - 1 - i) // every % 2 else ""}>{when(b, False)}</em>' if (n - 1 - i) % every == 0 else ""
         side = " r" if i >= n * 2 / 3 else " m" if i >= n / 3 else ""
         cols.append(f'<div class="col">{fills}{label}<div class="tip{side}"><b>{when(b)}{so_far}</b>{lines}</div></div>')
-        rows.append([when(b) + so_far] + [fmt(v) for _, _, v in parts])
+        rows.append([Cell(when(b) + so_far, b)] + [Cell(fmt(v), v, right=True) for _, _, v in parts])
     legend = ""
     if len(series) > 1:
         legend = '<div class="legend">' + "".join(f'<span><i class="key {cls}"></i>{name}</span>' for name, cls, _ in series) + "</div>"
     return (head + legend + f'<div class="plot">{grid}<div class="cols">{"".join(cols)}</div></div>'
             f'<details><summary>Show the numbers</summary>'
-            + table(["Hour" if hourly else "Day"] + [s[0] for s in series], rows[::-1], "") + "</details></figure>")
+            + table(["Hour" if hourly else "Day"] + [s[0] for s in series], rows[::-1], "", tools=False) + "</details></figure>")
 
 
 def bar_chart(title, rows, fmt=lambda n: f"{n:,}", cls="s1"):
@@ -1109,15 +1189,18 @@ def render_unnamed(r):
             did.append("<b>Used a risky port</b>")
         if d["current"] and ip in skips:
             did.append("Skips your ad blocking")
-        rows.append([f'<div class="who">{link("/device", r["period"], f"<b>{E(guess)}</b>", ip=ip)}<br>{tags}</div>',
-                     f'{E(ip)}<br><span class="muted">{E(mac)}</span><br>{hard}', clues, talks, f'<div class="fact">{"<br>".join(did)}</div>',
-                     f'<div class="fact">First {fmt_time(d["first_seen"], off)}<br><span class="muted">Last {ago(d["last_seen"], now)}</span></div>',
+        online = "Connected now" if now - d["last_seen"] < 300 else "Not connected"
+        maker = d["vendor"] or ("Maker hidden" if netinfo.is_private_mac(mac) else "Maker unknown")
+        rows.append([Cell(f'<div class="who">{link("/device", r["period"], f"<b>{E(guess)}</b>", ip=ip)}<br>{tags}</div>', guess, online),
+                     Cell(f'{E(ip)}<br><span class="muted">{E(mac)}</span><br>{hard}', ip, maker), clues, talks,
+                     Cell(f'<div class="fact">{"<br>".join(did)}</div>', r["dev_bytes"].get(ip, 0) if d["current"] else 0),
+                     Cell(f'<div class="fact">First {fmt_time(d["first_seen"], off)}<br><span class="muted">Last {ago(d["last_seen"], now)}</span></div>', d["first_seen"]),
                      f'<a href="/setup?{E(urllib.parse.urlencode({"add": mac}))}#names" class="fact">Name it</a>'])
     n = len(rows)
     return ('<section class="card"><h2>Unidentified devices' + (f' <span class="ver">{n}</span>' if n else "") + '</h2>'
             '<p class="why">Devices on your network that have no name yet, newest first. A new device appears here within about a minute or two, and leaves the list once it has a name. '
             '"Acts like" is a guess from the names it looks up. To work out which is which, turn a device\'s Wi-Fi off, wait about 20 minutes, and see which one stops being connected.</p>'
-            + table(["Probably", "Address and maker", "Clues", "Talks to most", "Activity", "Seen", ""], rows,
+            + table([Col("Probably", "Status"), Col("Address and maker", "Maker"), Col("Clues", sort=False), Col("Talks to most", sort=False), "Activity", "Seen", ""], rows,
                     "Every device seen in this period has a name.") + "</section>")
 
 
@@ -1219,26 +1302,26 @@ def render_report(r):
     out.append(render_unnamed(r))
 
     # plex
-    named = bool(cfg["tautulli_url"] and cfg["tautulli_key"])
+    with_names = bool(cfg["tautulli_url"] and cfg["tautulli_key"])
     rows = []
     for v in r["plex_visitors"]:
-        rows.append([*([who_cell(r, v["src"])] if named else []), *net_cells(r, v["src"]), f'<span class="num">{v["n"]:,}</span>', fmt_time(v["first"], off),
-                     f'{fmt_time(v["last"], off)}<br><span class="muted">{ago(v["last"], now)}</span>',
-                     fmt_bytes(r["plex_bytes"].get(v["src"], 0)) if r["plex_bytes"].get(v["src"]) else '<span class="muted">-</span>'])
+        rows.append([*([Cell(who_cell(r, v["src"]), ", ".join(x["user"] for x in r["who"].get(v["src"], [])))] if with_names else []), *net_cells(r, v["src"]), num(v["n"]), Cell(fmt_time(v["first"], off), v["first"]),
+                     Cell(f'{fmt_time(v["last"], off)}<br><span class="muted">{ago(v["last"], now)}</span>', v["last"]),
+                     size(r["plex_bytes"].get(v["src"]))])
     out.append('<section class="card"><h2>Plex remote access</h2>'
                f'<p class="why">Every internet address that connected to Plex through your firewall (outside port {E(cfg["plex_port_outside"])}). '
                'Each person streaming usually shows up as one or two addresses: their home internet, or their phone network. '
                'If you see far more addresses than people you share with, check <b>Plex → Settings → Manage Library Access</b>.'
                + (' Names come from who has <b>played</b> something from that address in the past year, so a person who only browsed, or whose address changed, shows no match.'
-                  if named else ' To see names here, connect Tautulli in <a href="/setup">Settings</a>.') + '</p>'
-               + table((["Who"] if named else []) + ["Address", "Internet provider", "Approximate location", "Connections", "First seen", "Last seen", "Data exchanged"], rows,
+                  if with_names else ' To see names here, connect Tautulli in <a href="/setup">Settings</a>.') + '</p>'
+               + table((["Who"] if with_names else []) + ["Address", Col("Internet provider", "Provider"), PLACE, "Connections", "First seen", "Last seen", "Data exchanged"], rows,
                        "No one connected to Plex from the internet in this period.")
                + "</section>")
-    if named:
+    if with_names:
         users = []
         for user, m in r["people"].items():
             places = (["home"] if m["home"] else []) + ([f'{len(m["away"])} internet address{"es" if len(m["away"]) > 1 else ""}'] if m["away"] else [])
-            users.append([person(r, user), short_list(m["players"], 4), E(" and ".join(places)), f'{m["n"]:,}', ago(m["last"], now)])
+            users.append([person(r, user), short_list(m["players"], 4), E(" and ".join(places)), num(m["n"]), since_cell(m["last"], now)])
         out.append('<section class="card"><h2>Who watches your Plex</h2>'
                    '<p class="why">Everyone who played something in this period, from Tautulli. Click a person for all their devices and addresses. '
                    'Many devices at many addresses can mean a login is being shared, or just someone who travels.</p>'
@@ -1249,43 +1332,42 @@ def render_report(r):
     for ip, d in sorted(r["names"].items(), key=lambda kv: ipaddress.ip_address(kv[0])):
         dns = r["dev_dns"].get(ip)
         kind = netinfo.device_kind(d["vendor"], d["mac"])
-        devs.append([dev_name(r, ip), E(kind) or '<span class="muted">unknown</span>', E(d["vendor"]) or '<span class="muted">unknown</span>',
-                     fmt_bytes(r["dev_bytes"][ip]) if r["dev_bytes"].get(ip) else '<span class="muted">-</span>',
-                     f'{dns["t"]:,} <span class="muted">({dns["b"]:,} blocked)</span>' if dns else '<span class="muted">-</span>',
-                     ago(d["last_seen"], now) if d["last_seen"] else '<span class="muted">not seen yet</span>'])
+        devs.append([dev_name(r, ip), named(kind), named(d["vendor"]), size(r["dev_bytes"].get(ip)),
+                     Cell(f'{dns["t"]:,} <span class="muted">({dns["b"]:,} blocked)</span>' if dns else '<span class="muted">-</span>', dns["t"] if dns else 0, right=True),
+                     Cell(ago(d["last_seen"], now) if d["last_seen"] else '<span class="muted">not seen yet</span>', d["last_seen"] or 0)])
     out.append('<section class="card"><h2>Your devices</h2>'
                '<p class="why">Everything seen on your home network. Click a device to see which companies it talks to and where they are. '
                '"What it is" is a guess from the manufacturer. You can name devices yourself in <a href="/setup#names">Settings</a>.</p>'
-               + table(["Device", "What it is", "Manufacturer", "Internet data", "Name lookups", "Last seen"], devs, "No devices found yet.")
+               + table(["Device", Col("What it is", "Type"), Col("Manufacturer", "Maker"), "Internet data", "Name lookups", "Last seen"], devs, "No devices found yet.")
                + "</section>")
 
     # blocked inbound
     charts = '<div class="pair">' + bar_chart("Most-wanted services", [(E(PORTS[p["dport"]][0]) if p["dport"] in PORTS else f'Port {p["dport"]}', p["n"]) for p in r["top_ports"]]) \
         + bar_chart("Countries it came from", [(E(c), n) for c, n, _ in r["in_countries"]]) + "</div>"
-    ports = [[port_desc(p["dport"], p["proto"]), f'{p["n"]:,}', f'{p["s"]:,}'] for p in r["top_ports"]]
-    srcs = [[*net_cells(r, s["src"]), f'{s["n"]:,}', f'{s["p"]}', ago(s["last"], now)] for s in r["top_sources"]]
+    ports = [[port_cell(p["dport"], p["proto"]), num(p["n"]), num(p["s"])] for p in r["top_ports"]]
+    srcs = [[*net_cells(r, s["src"]), num(s["n"]), num(s["p"]), since_cell(s["last"], now)] for s in r["top_sources"]]
     out.append('<section class="card"><h2>Blocked from the internet</h2>'
                '<p class="why">Automated scanners knock on every address on the internet all day, looking for anything left open. '
                'All of these were blocked. Nothing to do here; it shows the firewall doing its job.</p>' + charts
                + '<h3>What they were looking for</h3>' + table(["Service", "Attempts", "Addresses"], ports, "Nothing blocked in this period.")
-               + '<h3>Who knocked the most</h3>' + table(["Address", "Owner of the address", "Approximate location", "Attempts", "Ports tried", "Last"], srcs, "Nothing blocked in this period.")
+               + '<h3>Who knocked the most</h3>' + table(["Address", Col("Owner of the address", "Owner"), PLACE, "Attempts", "Ports tried", "Last"], srcs, "Nothing blocked in this period.")
                + '<h3>Where they came from</h3><p class="why">Attackers usually rent or hijack computers in other countries, so this is where the computer is, not who is behind it.</p>'
-               + table(["Country", "Attempts", "Addresses"], [[E(c), f"{n:,}", f"{k:,}"] for c, n, k in r["in_countries"][:8]], NO_GEO)
+               + table(["Country", "Attempts", "Addresses"], [[E(c), num(n), num(k)] for c, n, k in r["in_countries"]], NO_GEO)
                + "</section>")
 
     # trackers
-    tb = [[*dom_cells(r, x["domain"]), f'{x["n"]:,}', f'{x["c"]}'] for x in r["top_blocked"]]
+    tb = [[*dom_cells(r, x["domain"]), num(x["n"]), num(x["c"])] for x in r["top_blocked"]]
     bd = []
     for x in r["blocked_by_dev"]:
         pct = 100 * x["b"] / x["t"] if x["t"] else 0
-        bd.append([dev_name(r, x["client"]), f'{x["b"]:,}', f'{pct:.0f}%',
+        bd.append([dev_name(r, x["client"]), num(x["b"]), Cell(f"{pct:.0f}%", round(pct, 3), right=True),
                    dom_inline(r, r["dev_top_blocked"].get(x["client"], []))])
     out.append('<section class="card"><h2>Ads &amp; trackers blocked</h2>'
                '<p class="why">Devices that tried to reach advertising or tracking companies. The firewall answered "nothing there", so nothing was sent. '
                'A device with a high share of blocked lookups (smart TVs often are) is mostly phoning home to advertisers.</p>'
                + bar_chart("Devices with the most blocked", [(dev_link(r, x["client"]), x["b"]) for x in r["blocked_by_dev"]], cls="s2")
-               + '<h3>Most blocked</h3>' + table(["Tracker / ad domain", "Belongs to", "Times blocked", "Devices"], tb, "Nothing blocked yet.")
-               + '<h3>By device</h3>' + table(["Device", "Blocked", "Share of its lookups", "Mostly"], bd, "Nothing blocked yet.")
+               + '<h3>Most blocked</h3>' + table(["Tracker / ad domain", BELONGS, "Times blocked", "Devices"], tb, "Nothing blocked yet.")
+               + '<h3>By device</h3>' + table(["Device", "Blocked", "Share of its lookups", Col("Mostly", sort=False)], bd, "Nothing blocked yet.")
                + "</section>")
 
     # outbound
@@ -1293,16 +1375,16 @@ def render_report(r):
     for x in r["out_by_dev"]:
         dests = "<br>".join(f'{net_inline(r, ip)} <span class="muted">{fmt_bytes(b)}</span>' for ip, b in r["out_dest"].get(x["src"], []))
         doms = dom_inline(r, r["top_domains"].get(x["src"], []))
-        ob.append([dev_name(r, x["src"]), fmt_bytes(x["b"]), f'{x["d"]:,}', dests, doms])
+        ob.append([dev_name(r, x["src"]), size(x["b"]), num(x["d"]), dests, doms])
     out.append('<section class="card"><h2>What is leaving the house</h2>'
                '<p class="why">Which devices used the internet the most (data sent and received), where that data went, and what they looked up most. '
                'Look for a device that has no reason to be busy, like a camera or printer near the top.</p>'
                + '<div class="pair">' + bar_chart("Data by device", [(dev_link(r, x["src"]), x["b"]) for x in r["out_by_dev"]], fmt_bytes)
                + bar_chart("Data by country", [(E(c), n) for c, n, _ in r["out_countries"]], fmt_bytes) + "</div>"
-               + table(["Device", "Data", "Internet addresses", "Biggest destinations", "Most looked-up names"], ob,
+               + table(["Device", "Data", "Internet addresses", Col("Biggest destinations", sort=False), Col("Most looked-up names", sort=False)], ob,
                        "No traffic totals yet. These fill in once an hour.")
                + '<h3>Which countries</h3><p class="why">Where the servers are, approximately. Big companies use servers all over the world.</p>'
-               + table(["Country", "Data", "Addresses"], [[E(c), fmt_bytes(n), f"{k:,}"] for c, n, k in r["out_countries"][:10]], NO_GEO)
+               + table(["Country", "Data", "Addresses"], [[E(c), size(n), num(k)] for c, n, k in r["out_countries"]], NO_GEO)
                + "</section>")
 
     last = f'Updated {ago(STATUS["last_run"], now)}' if STATUS["last_run"] else "Waiting for first update"
@@ -1311,6 +1393,9 @@ def render_report(r):
     return page("Network Report", "".join(out), live=True)
 
 
+PLACE = Col("Approximate location", "Country")
+OWNER = Col("Owner", "Owner")
+BELONGS = Col("Belongs to", "Owner")
 NO_GEO = "No location information yet."
 
 
@@ -1347,10 +1432,10 @@ def render_device(r, ip):
     d = r["names"].get(ip) or {"name": "", "vendor": "", "mac": "", "first_seen": 0, "last_seen": 0}
     with db() as conn:
         dests = conn.execute("SELECT dst, SUM(bytes) b FROM flows WHERE src=? AND hour>=? GROUP BY dst ORDER BY b DESC", (ip, hour_of(since))).fetchall()
-        doms = conn.execute("SELECT domain, SUM(count) n FROM dns_daily WHERE client=? AND day>=? GROUP BY domain ORDER BY n DESC LIMIT 40",
-                            (ip, day_of(since, off))).fetchall()
-        blocked = conn.execute("SELECT domain, SUM(count) n FROM dns_blocked WHERE client=? AND hour>=? GROUP BY domain ORDER BY n DESC LIMIT 25",
-                               (ip, hour_of(since))).fetchall()
+        doms = conn.execute("SELECT domain, SUM(count) n FROM dns_daily WHERE client=? AND day>=? GROUP BY domain ORDER BY n DESC LIMIT ?",
+                            (ip, day_of(since, off), MOST_ROWS)).fetchall()
+        blocked = conn.execute("SELECT domain, SUM(count) n FROM dns_blocked WHERE client=? AND hour>=? GROUP BY domain ORDER BY n DESC LIMIT ?",
+                               (ip, hour_of(since), MOST_ROWS)).fetchall()
         dns = conn.execute("""SELECT dst, SUM(1) n, MAX(ts) last FROM fw WHERE kind='dns_bypass' AND src=? AND ts>? GROUP BY dst ORDER BY n DESC""", (ip, since)).fetchall()
     owners = {}
     for x in dests:
@@ -1360,8 +1445,8 @@ def render_device(r, ip):
         c = netinfo.ip_info(x["dst"])["country"]
         if c:
             o[2].add(c)
-    own = [[f"<b>{E(k)}</b>", fmt_bytes(v[0]), f"{v[1]:,}", E(", ".join(sorted(v[2])[:4]))]
-           for k, v in sorted(owners.items(), key=lambda kv: -kv[1][0])[:15]]
+    own = [[f"<b>{E(k)}</b>", size(v[0]), num(v[1]), E(", ".join(sorted(v[2])[:4]))]
+           for k, v in sorted(owners.items(), key=lambda kv: -kv[1][0])[:MOST_ROWS]]
     mac = d["mac"]
     body = card("About this device", "The type is a guess based on who made its network chip.", facts([
         ("What it is", E(netinfo.device_kind(d["vendor"], mac)) or "unknown"), ("Manufacturer", E(d["vendor"]) or "unknown"),
@@ -1372,15 +1457,15 @@ def render_device(r, ip):
                  "Cloudflare and Akamai carry traffic for thousands of other services.",
                  table(["Owner", "Data", "Addresses", "Countries"], own, "No traffic totals for this device yet. These fill in once an hour."))
     body += card("Biggest destinations", "Data sent and received.",
-                 table(["Address", "Owner", "Approximate location", "Data"], [[*net_cells(r, x["dst"]), fmt_bytes(x["b"])] for x in dests[:25]], "Nothing yet."))
+                 table(["Address", OWNER, PLACE, "Data"], [[*net_cells(r, x["dst"]), size(x["b"])] for x in dests[:MOST_ROWS]], "Nothing yet."))
     body += card("Names it looked up", "The websites and services it asked for. Lookups that skip your firewall do not show here.",
-                 table(["Name", "Belongs to", "Times"], [[*dom_cells(r, x["domain"]), f'{x["n"]:,}'] for x in doms], "Nothing yet."))
+                 table(["Name", BELONGS, "Times"], [[*dom_cells(r, x["domain"]), num(x["n"])] for x in doms], "Nothing yet."))
     body += card("Blocked ads and trackers", "What your ad blocking stopped on this device.",
-                 table(["Name", "Belongs to", "Times"], [[*dom_cells(r, x["domain"]), f'{x["n"]:,}'] for x in blocked], "Nothing blocked in this period."))
+                 table(["Name", BELONGS, "Times"], [[*dom_cells(r, x["domain"]), num(x["n"])] for x in blocked], "Nothing blocked in this period."))
     if dns:
         body += card("Outside DNS servers", "This device sometimes asks these servers for names, which skips your ad blocking.",
-                     table(["Address", "Owner", "Approximate location", "Times", "Last"],
-                           [[*net_cells(r, x["dst"]), f'{x["n"]:,}', ago(x["last"], now)] for x in dns], ""))
+                     table(["Address", OWNER, PLACE, "Times", "Last"],
+                           [[*net_cells(r, x["dst"]), num(x["n"]), since_cell(x["last"], now)] for x in dns], ""))
     title = dev_title(r, ip)
     return detail_page(r, title, f'{E(ip) + ", " if title != ip else ""}{r["label"]}', body)
 
@@ -1398,16 +1483,16 @@ def render_person(r, user):
     def where(ip):
         if is_public(ip):
             return net_cells(r, ip)
-        return [dev_name(r, ip), "", "In your home"]
+        return [dev_name(r, ip), Cell("", "", "Your home"), Cell("In your home", "In your home", "Your home")]
 
     body = card("Devices", "Each device they have played something on in the past year.",
-                table(["Device", "Type", "Plays", "Addresses", "Last played"],
-                      [[f'<b>{E(x["player"]) or "unknown"}</b>', E(x["platform"]), f'{x["n"]:,}', f'{x["a"]:,}', ago(x["last"], now)] for x in devs], ""))
+                table(["Device", Col("Type", "Type"), "Plays", "Addresses", "Last played"],
+                      [[f'<b>{E(x["player"]) or "unknown"}</b>', named(x["platform"]), num(x["n"]), num(x["a"]), since_cell(x["last"], now)] for x in devs], ""))
     body += card("Addresses", "Where they played from in the past year. Phones and some internet providers change address often. "
                  f'"Reached your Plex" is from your firewall, in {r["label"]}.',
-                 table(["Address", "Internet provider", "Approximate location", "Devices", "Plays", "Last played", "Reached your Plex"],
-                       [[*where(x["ip"]), short_list((x["players"] or "").split(","), 4), f'{x["n"]:,}', ago(x["last"], now),
-                         ago(seen[x["ip"]], now) if x["ip"] in seen else '<span class="muted">-</span>'] for x in ips], ""))
+                 table(["Address", Col("Internet provider", "Provider"), PLACE, "Devices", "Plays", "Last played", "Reached your Plex"],
+                       [[*where(x["ip"]), short_list((x["players"] or "").split(","), 4), num(x["n"]), since_cell(x["last"], now),
+                         since_cell(seen[x["ip"]], now) if x["ip"] in seen else Cell('<span class="muted">-</span>', 0)] for x in ips], ""))
     return detail_page(r, user, "Plex user, from Tautulli", body)
 
 
@@ -1415,9 +1500,9 @@ def render_ip(r, ip):
     since, now = r["now"] - r["secs"], r["now"]
     i = netinfo.ip_info(ip)
     with db() as conn:
-        used = conn.execute("SELECT src, SUM(bytes) b FROM flows WHERE dst=? AND hour>=? GROUP BY src ORDER BY b DESC LIMIT 25", (ip, hour_of(since))).fetchall()
+        used = conn.execute("SELECT src, SUM(bytes) b FROM flows WHERE dst=? AND hour>=? GROUP BY src ORDER BY b DESC LIMIT ?", (ip, hour_of(since), MOST_ROWS)).fetchall()
         fw = conn.execute("""SELECT kind, dport, proto, COUNT(*) n, MAX(ts) last FROM fw WHERE src=? AND ts>? AND kind IN ('wan_block','wan_pass','plex')
-                             GROUP BY kind, dport, proto ORDER BY n DESC LIMIT 25""", (ip, since)).fetchall()
+                             GROUP BY kind, dport, proto ORDER BY n DESC LIMIT ?""", (ip, since, MOST_ROWS)).fetchall()
     what = {"wan_block": "Blocked", "wan_pass": "Let in", "plex": "Let in (Plex)"}
     body = card("Who it belongs to", "The company that runs this address. For a person at home, that is their internet provider. "
                 "Locations are estimates: often the right country and region, less often the right city.", facts([
@@ -1426,11 +1511,11 @@ def render_ip(r, ip):
     if r["who"].get(ip):
         body += card("Plex users at this address", "People who played something from here in the past year.",
                      table(["Person", "Devices", "Plays", "Last played"],
-                           [[person(r, x["user"]), short_list((x["players"] or "").split(","), 6), f'{x["n"]:,}', ago(x["last"], now)] for x in r["who"][ip]], ""))
+                           [[person(r, x["user"]), short_list((x["players"] or "").split(","), 6), num(x["n"]), since_cell(x["last"], now)] for x in r["who"][ip]], ""))
     body += card("Your devices that used it", "Data sent and received.",
-                 table(["Device", "Data"], [[dev_name(r, x["src"]), fmt_bytes(x["b"])] for x in used], "None in this period."))
+                 table(["Device", "Data"], [[dev_name(r, x["src"]), size(x["b"])] for x in used], "None in this period."))
     body += card("What it tried from the internet", "Connections this address started toward your home.",
-                 table(["Result", "Service", "Times", "Last"], [[what[x["kind"]], port_desc(x["dport"], x["proto"]), f'{x["n"]:,}', ago(x["last"], now)] for x in fw],
+                 table([Col("Result", "Result"), "Service", "Times", "Last"], [[named(what[x["kind"]]), port_cell(x["dport"], x["proto"]), num(x["n"]), since_cell(x["last"], now)] for x in fw],
                        "None in this period."))
     return detail_page(r, ip, f'{E(i["owner"]) or "Internet address"}, {r["label"]}', body)
 
@@ -1450,7 +1535,7 @@ def render_domain(r, name):
         ips = []
     servers = [ip for ip in ips if is_public(ip)][:8]
     if servers:
-        where = table(["Address", "Owner", "Approximate location"], [net_cells(r, ip) for ip in servers], "")
+        where = table(["Address", OWNER, PLACE], [net_cells(r, ip) for ip in servers], "")
     elif ips:
         where = '<p class="empty">Blocked by your ad blocking, or a home address, so there is no internet server to show.</p>'
     else:
@@ -1458,7 +1543,7 @@ def render_domain(r, name):
     body = card("Who it belongs to", "From a built-in list of well-known services.", facts([
         ("Owner", E(owner) or "Not in the built-in list. The server owner below is the best clue."), ("Used for", E(use))]))
     body += card("Where its servers are", "The company here is often a hosting company, not the owner of the name. The nearest server is usually picked, so this can change.", where)
-    rows = [[dev_name(r, c), f"{ok.get(c, 0):,}", f"{bl.get(c, 0):,}"] for c in sorted(ok.keys() | bl.keys(), key=lambda c: -(ok.get(c, 0) + bl.get(c, 0)))]
+    rows = [[dev_name(r, c), num(ok.get(c, 0)), num(bl.get(c, 0))] for c in sorted(ok.keys() | bl.keys(), key=lambda c: -(ok.get(c, 0) + bl.get(c, 0)))]
     body += card("Your devices that asked for it", "How often each device looked it up.", table(["Device", "Allowed", "Blocked"], rows, "None in this period."))
     return detail_page(r, name, f'{E(owner) or "Website or service"}, {r["label"]}', body)
 

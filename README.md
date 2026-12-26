@@ -14,6 +14,8 @@ A plain-English report of what an OPNsense firewall blocks and sees:
 - **Ads & trackers blocked**: the top blocked domains, and which devices tried to reach them.
 - **What is leaving the house**: the busiest devices, where their data went, and what they looked up.
 
+Every table sorts when you click a heading. Tables with six or more rows also have a search box, and most have filters such as maker, owner or country. Your choices stay while the page updates itself, until you close the tab.
+
 Click any device, internet address or domain to see who it belongs to. Owner and approximate location come from the free [DB-IP Lite](https://db-ip.com) databases (CC BY 4.0), which the app downloads once a month (about 60 MB, 150 MB on disk). Lookups happen on the Umbrel, so the addresses you visit are not sent anywhere.
 
 It is read-only, keeps 60 days of history in the app's `data/state` folder, and is written in standard-library Python running on the official `python` Alpine image.

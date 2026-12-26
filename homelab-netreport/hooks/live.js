@@ -1,8 +1,151 @@
 // Keeps an open report up to date: every minute, fetch this same page and swap in its contents,
-// keeping the scroll position and anything the reader has opened. The only script the app has.
+// keeping the scroll position and anything the reader has opened. Also adds sorting, searching and filters to the
+// tables. The only script the app has; without it the tables simply show everything.
 (function () {
   "use strict";
-  var EVERY = 60000, last = Date.now(), busy = false, clears = 0;
+  var EVERY = 60000, last = Date.now(), busy = false, clears = 0, typed = 0;
+
+  // ---- Tables: click a heading to sort; longer ones also get a search box, drop-down filters and "Show all".
+  var FEW = 10, TOOLS_FROM = 6, STORE = "netreport-tables";
+  var order = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+  var states = {};  // what the reader chose for each table; kept until the tab is closed, so Back does not lose it
+  try { states = JSON.parse(sessionStorage.getItem(STORE)) || {}; } catch (e) { /* storage is off */ }
+
+  function make(tag, props) { return Object.assign(document.createElement(tag), props); }
+
+  function tableKey(table) {
+    var about = new URLSearchParams(location.search), box = table.closest("figure, section");
+    about.delete("period");
+    return [location.pathname, about, title(box && box.querySelector("h3, h2")),
+      Array.prototype.map.call(table.querySelectorAll("th"), text).slice(0, 3)].join("|");
+  }
+
+  function setUpTable(table) {
+    var body = table.tBodies[0], rows = Array.prototype.slice.call(body.rows), heads = Array.prototype.slice.call(table.querySelectorAll("th"));
+    if (rows.length < 2) return;
+    var key = tableKey(table), s = states[key] || (states[key] = { q: "", picks: {}, col: "", desc: false, all: false });
+    var wrap = table.parentElement, tools = !table.hasAttribute("data-plain") && rows.length >= TOOLS_FROM;
+    var names = heads.map(text), sortable = heads.map(function (h) { return !h.hasAttribute("data-nosort"); });
+    var words = rows.map(function (tr) { return Array.prototype.map.call(tr.cells, text).join(" ").toLowerCase(); });
+    var search, sortBy, turn, reset, count, picks = [];
+
+    function value(i, col) {
+      var td = rows[i].cells[col], v = td.dataset.value;
+      if (heads[col].hasAttribute("data-n")) return Number(v) || 0;
+      return v === undefined ? text(td) : v;
+    }
+
+    function sortTo(name, desc) { s.col = name; s.desc = desc; draw(); }
+
+    function draw() {
+      var col = s.col ? names.indexOf(s.col) : -1, find = s.q.toLowerCase().split(/\s+/).filter(Boolean);
+      var show = rows.map(function (_, i) { return i; }).filter(function (i) {
+        return !tools || (find.every(function (w) { return words[i].includes(w); }) &&
+          picks.every(function (p) { return !s.picks[p.name] || rows[i].cells[p.col].dataset.pick === s.picks[p.name]; }));
+      });
+      if (col >= 0) {
+        show.sort(function (a, b) {
+          var x = value(a, col), y = value(b, col);
+          if (x === "" || y === "") return (x === "") - (y === "") || a - b;  // unknown goes last either way
+          var d = typeof x === "number" ? x - y : order.compare(x, y);
+          return (s.desc ? -d : d) || a - b;
+        });
+      }
+      var most = tools && !s.all && show.length > FEW + 2 ? FEW : show.length;
+      rows.forEach(function (tr) { tr.hidden = true; tr.classList.remove("end"); });
+      show.forEach(function (i, at) { rows[i].hidden = at >= most; body.appendChild(rows[i]); });
+      if (most) rows[show[most - 1]].classList.add("end");
+      heads.forEach(function (h, i) {
+        if (i === col) h.setAttribute("aria-sort", s.desc ? "descending" : "ascending"); else h.removeAttribute("aria-sort");
+      });
+      if (tools) {
+        var narrowed = Boolean(find.length) || picks.some(function (p) { return s.picks[p.name]; });
+        search.classList.toggle("on", Boolean(find.length));
+        picks.forEach(function (p) { p.el.value = s.picks[p.name] || ""; p.el.classList.toggle("on", Boolean(s.picks[p.name])); });
+        sortBy.value = col < 0 ? "" : s.col;
+        turn.hidden = col < 0;
+        turn.textContent = s.desc ? "\u2193" : "\u2191";
+        turn.setAttribute("aria-label", s.desc ? "Sorted high to low. Reverse" : "Sorted low to high. Reverse");
+        reset.hidden = !narrowed && col < 0;
+        count.textContent = table.hasAttribute("data-capped") ? (narrowed ? show.length + " of the top " : "Top ") + rows.length : narrowed ? show.length + " of " + rows.length : rows.length + " in total";
+        none.hidden = show.length > 0;
+        table.hidden = !show.length;
+        more.hidden = show.length <= FEW + 2;
+        more.textContent = s.all ? "Show fewer" : "Show all " + show.length;
+      }
+      try { sessionStorage.setItem(STORE, JSON.stringify(states)); } catch (e) { /* storage is off */ }
+    }
+
+    heads.forEach(function (h, i) {
+      if (!sortable[i]) return;
+      var b = make("button", { type: "button", textContent: names[i] });
+      b.dataset.focus = key + "|sort|" + i;
+      h.replaceChildren(b);
+      // Numbers start with the biggest or newest, words with A. A third click goes back to the usual order.
+      b.addEventListener("click", function () {
+        var first = h.hasAttribute("data-n");
+        if (s.col !== names[i]) sortTo(names[i], first); else if (s.desc === first) sortTo(names[i], !first); else sortTo("", false);
+      });
+    });
+
+    if (tools) {
+      var bar = make("div", { className: "tools" }), none = make("p", { className: "empty none", textContent: "Nothing matches. Try fewer words, or press Reset." });
+      var more = make("button", { type: "button", className: "more" });
+      search = make("input", { type: "search", placeholder: "Search this table", value: s.q, autocomplete: "off" });
+      search.setAttribute("aria-label", "Search this table");
+      search.dataset.focus = key + "|search";
+      search.addEventListener("input", function () { typed = Date.now(); s.q = search.value; draw(); });
+      bar.append(search);
+      heads.forEach(function (h, i) {
+        var name = h.dataset.pick, tally = {};
+        if (!name) return;
+        rows.forEach(function (tr) { var v = tr.cells[i].dataset.pick; if (v) tally[v] = (tally[v] || 0) + 1; });
+        var chosen = s.picks[name];
+        if (chosen && !tally[chosen]) tally[chosen] = 0;  // keep the choice even if an update left nothing in it
+        var choices = Object.keys(tally).sort(order.compare);
+        if (choices.length < 2) return;
+        var el = make("select", {});
+        el.setAttribute("aria-label", "Filter by " + name.toLowerCase());
+        el.dataset.focus = key + "|pick|" + name;
+        el.append(new Option(name + ": all", ""));
+        choices.forEach(function (c) { el.append(new Option(c + " (" + tally[c] + ")", c)); });
+        el.addEventListener("change", function () { s.picks[name] = el.value; el.blur(); draw(); });
+        picks.push({ name: name, col: i, el: el });
+        bar.append(el);
+      });
+      // On a phone the rows become cards with no headings to tap, so sorting gets its own menu there.
+      sortBy = make("select", { className: "bysort" });
+      sortBy.setAttribute("aria-label", "Sort by");
+      sortBy.dataset.focus = key + "|sortby";
+      sortBy.append(new Option("Sort: usual order", ""));
+      names.forEach(function (n, i) { if (sortable[i]) sortBy.append(new Option("Sort: " + n, n)); });
+      sortBy.addEventListener("change", function () {
+        var i = names.indexOf(sortBy.value);
+        sortBy.blur();
+        sortTo(sortBy.value, i >= 0 && heads[i].hasAttribute("data-n"));
+      });
+      turn = make("button", { type: "button", className: "bysort" });
+      turn.dataset.focus = key + "|turn";
+      turn.addEventListener("click", function () { sortTo(s.col, !s.desc); });
+      reset = make("button", { type: "button", textContent: "Reset" });
+      reset.addEventListener("click", function () { s.q = search.value = ""; s.picks = {}; search.focus({ preventScroll: true }); sortTo("", false); });
+      count = make("span", { className: "count" });
+      count.setAttribute("role", "status");
+      more.dataset.focus = key + "|more";
+      more.addEventListener("click", function () {
+        s.all = !s.all;
+        draw();
+        if (!s.all && wrap.getBoundingClientRect().top < 0) bar.scrollIntoView();
+      });
+      bar.append(sortBy, turn, reset, count);
+      wrap.before(bar);
+      wrap.append(none);
+      wrap.after(more);
+    }
+    draw();
+  }
+
+  function setUpTables(main) { main.querySelectorAll(".tbl > table").forEach(setUpTable); }
 
   function text(el) { return el ? el.textContent.trim() : ""; }
 
@@ -14,8 +157,6 @@
     var box = details.closest("figure, section");
     return title(box && box.querySelector("h3, h2")) + "|" + text(details.querySelector("summary"));
   }
-
-  function heading(card) { return title(card.querySelector("h2")); }
 
   // The headings and table rows of a page, each with a name that survives an update.
   function places(main) {
@@ -29,26 +170,34 @@
   function swap(next) {
     var main = document.querySelector("main"), open = {}, sideways = {}, focus = null;
     main.querySelectorAll("details[open]").forEach(function (d) { open[keyOf(d)] = true; });
-    main.querySelectorAll(".card").forEach(function (c) {
-      if (c.scrollLeft) sideways[heading(c)] = c.scrollLeft;
+    main.querySelectorAll(".tbl").forEach(function (c) {
+      if (c.scrollLeft) sideways[tableKey(c.firstChild)] = c.scrollLeft;
     });
     // Remember what is at the top of the screen, and put it back in the same spot afterwards.
     var seen = window.scrollY > 0 ? places(main).map(function (p) { return { name: p.name, top: p.el.getBoundingClientRect().top, tall: p.el.offsetHeight }; })
       .filter(function (p) { return p.tall && p.top >= 0; }) : [];
     var active = document.activeElement;
-    if (active && main.contains(active)) focus = active.tagName === "SUMMARY" ? { d: keyOf(active.parentElement) } : { href: active.getAttribute("href") };
+    if (active && main.contains(active)) focus = active.tagName === "SUMMARY" ? { d: keyOf(active.parentElement) } :
+      active.dataset.focus ? { on: active.dataset.focus, from: active.selectionStart, to: active.selectionEnd } : { href: active.getAttribute("href") };
 
+    setUpTables(next);
     main.replaceWith(next);
     next.querySelectorAll("details").forEach(function (d) {
       if (open[keyOf(d)]) d.open = true;
       if (focus && focus.d === keyOf(d)) d.querySelector("summary").focus({ preventScroll: true });
     });
+    if (focus && focus.on) {
+      var same = Array.prototype.find.call(next.querySelectorAll("[data-focus]"), function (el) { return el.dataset.focus === focus.on; });
+      if (same) same.focus({ preventScroll: true });
+      if (same && same.tagName === "INPUT") same.setSelectionRange(focus.from, focus.to);
+    }
     if (focus && focus.href) {
       var link = Array.prototype.find.call(next.querySelectorAll("a"), function (a) { return a.getAttribute("href") === focus.href; });
       if (link) link.focus({ preventScroll: true });
     }
-    next.querySelectorAll(".card").forEach(function (c) {
-      if (sideways[heading(c)]) c.scrollLeft = sideways[heading(c)];
+    next.querySelectorAll(".tbl").forEach(function (c) {
+      var left = sideways[tableKey(c.firstChild)];
+      if (left) c.scrollLeft = left;
     });
     var now = {};
     places(next).forEach(function (p) { if (!(p.name in now) && p.el.offsetHeight) now[p.name] = p.el; });
@@ -75,8 +224,9 @@
   }
 
   async function update() {
-    // Wait while the page is hidden, a chart's numbers are being read, or text is being selected.
-    if (busy || document.hidden || document.querySelector(".col:hover") || String(window.getSelection())) return;
+    // Wait while the page is hidden, a chart's numbers are being read, text is being selected, a menu is open, or someone is typing.
+    if (busy || document.hidden || document.querySelector(".col:hover") || String(window.getSelection()) ||
+        document.querySelector("main select:focus") || Date.now() - typed < 3000) return;
     busy = true;
     try {
       await load(location.href);
@@ -96,6 +246,7 @@
     load(form.action, { method: "POST", body: new URLSearchParams(new FormData(form)) }).catch(function () { form.submit(); });
   });
 
+  setUpTables(document.querySelector("main"));
   document.documentElement.style.overflowAnchor = "none";  // swap() does this job; both at once would move the page twice
   setInterval(function () { if (Date.now() - last >= EVERY - 500) update(); }, 5000);
   document.addEventListener("visibilitychange", function () { if (!document.hidden && Date.now() - last >= EVERY) update(); });
