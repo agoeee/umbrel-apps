@@ -1,0 +1,67 @@
+manifestVersion: 1
+id: homelab-widgets
+storage:
+  dataRoot: data
+category: automation
+name: Homelab Widgets
+version: "0.1.0"
+tagline: What needs your attention across your apps, on your home screen
+icon: https://raw.githubusercontent.com/agoeee/umbrel-apps/main/homelab-widgets/icon.svg
+description: >-
+  Homelab Widgets checks your other Umbrel apps once a minute and shows what matters on the umbrelOS home screen:
+  apps that stopped, cameras or mesh nodes that went offline, unread mesh messages, media requests waiting for approval,
+  and anything Network Report thinks is worth a look.
+
+
+  It works with Frigate, Immich, MeshDeck, Network Report, Ollama, Open WebUI, Seerr, Sure and Tailscale.
+  It only reads, and never changes anything in them. Request and photo counts need an API key, which you enter in the app.
+releaseNotes: ""
+developer: homelab
+website: https://github.com/agoeee/umbrel-apps
+dependencies: []
+repo: https://github.com/agoeee/umbrel-apps
+support: https://github.com/agoeee/umbrel-apps/issues
+port: 8475
+gallery: []
+path: ""
+defaultUsername: ""
+defaultPassword: ""
+widgets:
+  - id: "attention"
+    type: "list-emoji"
+    refresh: "1m"
+    endpoint: "web:8080/widgets/attention"
+    link: ""
+    example:
+      type: "list-emoji"
+      link: ""
+      count: "3"
+      items:
+        - emoji: "📷"
+          text: "Driveway camera is offline"
+        - emoji: "🎬"
+          text: "2 requests to approve"
+        - emoji: "💬"
+          text: "4 unread mesh messages"
+  - id: "glance"
+    type: "four-stats"
+    refresh: "1m"
+    endpoint: "web:8080/widgets/glance"
+    link: ""
+    example:
+      type: "four-stats"
+      link: ""
+      items:
+        - title: "Cameras, 24h"
+          text: "12"
+          subtext: "alerts"
+        - title: "Mesh"
+          text: "18"
+          subtext: "online"
+        - title: "Requests"
+          text: "2"
+          subtext: "waiting"
+        - title: "Photos"
+          text: "18.2K"
+submitter: homelab
+submission: https://github.com/agoeee/umbrel-apps
