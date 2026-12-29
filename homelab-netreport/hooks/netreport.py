@@ -28,7 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import netinfo
 
-VERSION = "0.7.0"  # keep the same as version in umbrel-app.yml
+VERSION = "0.8.0"  # keep the same as version in umbrel-app.yml
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "netreport.sqlite")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
@@ -938,10 +938,11 @@ class Cell(str):
 
 
 class Col(str):
-    """Table heading. pick names a drop-down filter for the column; sort=False is for columns with no useful order."""
-    def __new__(cls, text, pick="", sort=True):
+    """Table heading. pick names a drop-down filter for the column; sort=False is for columns with no useful order.
+    On a phone a row is folded to its first cell. show="lead" also puts this column on the right of it, show="sub" below it."""
+    def __new__(cls, text, pick="", sort=True, show=""):
         self = super().__new__(cls, text)
-        self.pick, self.sort = pick, sort
+        self.pick, self.sort, self.show = pick, sort, show
         return self
 
 
@@ -961,6 +962,10 @@ def size(n):
     return Cell(fmt_bytes(n) if n else '<span class="muted">-</span>', n or 0, right=True)
 
 
+def times(n):
+    return "once" if n == 1 else f"{n:,} times"
+
+
 def since_cell(ts, now):
     return Cell(ago(ts, now), ts)
 
@@ -975,6 +980,7 @@ def table(headers, rows, empty, tools=True):
         attrs = ' class="num"' if getattr(first, "right", False) else ""
         attrs += ' data-n' if isinstance(getattr(first, "value", None), (int, float)) else ""
         attrs += f' data-pick="{E(h.pick)}"' if getattr(h, "pick", "") else ""
+        attrs += f' data-show="{h.show}"' if getattr(h, "show", "") else ""
         attrs += ' data-nosort' if not h or not getattr(h, "sort", True) else ""
         th += f"<th{attrs}>{h}</th>"
 
@@ -993,19 +999,13 @@ def table(headers, rows, empty, tools=True):
 
 
 CSS = """
-:root{--bg:#f6f7f9;--card:#fff;--ink:#1c2430;--muted:#6b7684;--line:#e5e8ec;--accent:#2f6fde;--warn:#b55d00;--ok:#1f8a4c;--s1:#257de0;--s2:#f47230}
-@media (prefers-color-scheme:dark){:root{--bg:#11151b;--card:#1a2029;--ink:#e6e9ee;--muted:#93a0b0;--line:#2a323d;--accent:#6c9cff;--warn:#f0a34a;--ok:#4cc47f;--s1:#338ced;--s2:#e76624}}
+:root{--bg:#f3f5f8;--card:#fff;--ink:#17202c;--muted:#5d6877;--line:#e2e6ec;--accent:#2f6fde;--warn:#b55d00;--ok:#1f8a4c;--s1:#257de0;--s2:#f47230}
+@media (prefers-color-scheme:dark){:root{--bg:#0e1218;--card:#171d26;--ink:#e8ebf0;--muted:#96a3b4;--line:#27303c;--accent:#6c9cff;--warn:#f0a34a;--ok:#4cc47f;--s1:#338ced;--s2:#e76624}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
-main{max-width:1240px;margin:0 auto;padding:24px 16px 60px}h1{font-size:24px;margin:0}h2{font-size:19px;margin:0 0 4px}
-.sub{color:var(--muted);margin:2px 0 0}.top{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap;margin-bottom:18px}
-nav a{padding:6px 12px;border:1px solid var(--line);border-radius:8px;color:var(--ink);text-decoration:none;margin-left:4px;background:var(--card)}
-nav a.on{background:var(--accent);border-color:var(--accent);color:#fff}
-.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px;margin:14px 0;overflow-x:auto}
-h3{font-size:15px;margin:16px 0 4px}
-.why{color:var(--muted);margin:0 0 12px}.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
-.tile{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}.tile .n{font-size:28px;font-weight:700}
-.tile .t{color:var(--muted)}
-.tbl{border:1px solid var(--line);border-radius:10px;overflow-x:auto;margin:8px 0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin:0 0 16px}
+h1{font-size:26px;line-height:1.2;margin:0;letter-spacing:-.01em;overflow-wrap:anywhere}h2{font-size:18px;margin:0 0 4px}h3{font-size:15px;margin:16px 0 4px}
+.sub{color:var(--muted);margin:2px 0 0}.why{color:var(--muted);margin:0 0 10px}
+.why{color:var(--muted);margin:0 0 12px}.tbl{border:1px solid var(--line);border-radius:10px;overflow-x:auto;margin:8px 0}
 table{width:100%;border-collapse:collapse;font-size:14px}th{text-align:left;color:var(--muted);font-size:13px;font-weight:600;background:var(--bg);border-bottom:1px solid var(--line);padding:8px 10px;white-space:nowrap}
 td{border-bottom:1px solid var(--line);padding:10px;vertical-align:top}tbody tr:last-child td,tbody tr.end td{border-bottom:0}tbody tr:hover{background:color-mix(in srgb,var(--accent) 6%,transparent)}
 td.num,th.num{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
@@ -1016,11 +1016,8 @@ th button::after{content:"\\2195";opacity:.4;font-size:12px}th[aria-sort=ascendi
 .tools button,.more{margin:0;padding:0 12px;height:36px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-size:14px}.tools .bysort{display:none}.count{color:var(--muted);font-size:13px;margin-left:auto}
 .more{display:block;width:100%;color:var(--accent);margin:0 0 12px}.none{padding:18px 12px;margin:0;text-align:center}
 .muted{color:var(--muted);font-size:13px}.empty{color:var(--muted);font-style:italic}
-.flag{border-left:4px solid var(--warn);padding:8px 12px;margin:8px 0;background:color-mix(in srgb,var(--warn) 8%,transparent);border-radius:6px}
-.flag{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}.flag>div{min-width:0;overflow-wrap:anywhere}.flag.off{border-color:var(--line);background:none}
-.clear{flex:none}.clear button{margin:0;padding:5px 12px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-size:13px}.card>.clear{text-align:right;margin:8px 12px}
 .okmsg{border-left:4px solid var(--ok);padding:8px 12px;margin:8px 0;background:color-mix(in srgb,var(--ok) 8%,transparent);border-radius:6px}
-.charts{overflow:visible}.pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:4px 32px}.chart{margin:14px 0 6px;min-width:0}.chart h3{margin:0}.chart .why{margin:0 0 8px;font-size:13px}
+.charts{overflow:visible}.charts>.chart{margin:0}.pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:4px 32px}.chart{margin:14px 0 6px;min-width:0}.chart h3{margin:0}.chart .why{margin:0 0 8px;font-size:13px}
 .s1{background:var(--s1)}.s2{background:var(--s2)}.key{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px}
 .legend{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:13px;color:var(--muted)}
 .plot{position:relative;height:150px;margin:14px 14px 28px 52px}.tick{position:absolute;left:0;right:0;border-top:1px solid var(--line)}
@@ -1034,15 +1031,6 @@ th button::after{content:"\\2195";opacity:.4;font-size:12px}th[aria-sort=ascendi
 details summary{cursor:pointer;color:var(--muted);font-size:13px}details table{margin-top:6px}
 .hbars{display:grid;grid-template-columns:minmax(0,38%) 1fr;gap:7px 12px;align-items:center;margin:8px 0 18px;font-size:14px}.hl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hb{display:flex;align-items:center;gap:8px}.hb i{height:14px;min-width:2px;border-radius:0 4px 4px 0}.hb span{white-space:nowrap}
-@media (max-width:640px){
-.card{padding:16px 14px}.tools input{flex:1 1 100%;max-width:none}.tools input,.tools select{height:42px;font-size:16px}.tools select{flex:1 1 40%;max-width:none}.tools button{height:42px}.tools .bysort{display:block}.count{margin:0;flex-basis:100%}.more{height:44px}
-.tbl:not(details .tbl){border:0;overflow:visible}
-.tbl:not(details .tbl) :is(table,tbody){display:block}.tbl:not(details .tbl) thead{display:none}
-.tbl:not(details .tbl) tr{display:grid;grid-template-columns:1fr 1fr;gap:10px 14px;border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin:0 0 10px;background:var(--bg)}
-.tbl:not(details .tbl) td{display:block;border:0;padding:0;text-align:left;white-space:normal;min-width:0;overflow-wrap:anywhere}
-.tbl:not(details .tbl) td:first-child{grid-column:1/-1;font-size:15px}
-.tbl:not(details .tbl) td:not(:first-child)[data-label]::before{content:attr(data-label);display:block;color:var(--muted);font-size:12px}
-.tbl:not(details .tbl) .fact{white-space:normal}}
 @media (max-width:480px){.col>em.alt{display:none}}
 @media (forced-colors:active){.s1,.s2{forced-color-adjust:none}}
 .err{border:1px solid var(--warn);color:var(--warn);border-radius:8px;padding:10px 14px;margin:12px 0}
@@ -1055,16 +1043,136 @@ dl{display:grid;grid-template-columns:minmax(120px,max-content) 1fr;gap:6px 18px
 .two{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:0 28px}
 .who{min-width:150px}.fact{white-space:nowrap}[hidden]{display:none!important}
 .tag{display:inline-block;margin:4px 4px 0 0;padding:1px 7px;border:1px solid var(--ok);border-radius:6px;font-size:12px;color:var(--ok)}.tag.off{border-color:var(--line);color:var(--muted)}.tag.new{border-color:var(--warn);color:var(--warn)}
-footer{color:var(--muted);font-size:13px;margin-top:24px}footer a{color:var(--muted)}
+footer{color:var(--muted);font-size:13px;margin-top:8px}footer a{color:var(--muted)}
+
+.plain{max-width:760px;margin:0 auto;padding:24px 16px 60px}.plain .card{margin-top:16px}.back{display:inline-block;margin-bottom:6px}
+.app{display:grid;grid-template-columns:216px minmax(0,1fr);max-width:1440px;margin:0 auto}.content{padding:24px 28px 40px;min-width:0}#stale{grid-column:1/-1;margin:12px 28px 0}
+.menu{position:sticky;top:0;align-self:start;height:100vh;padding:26px 12px 20px;display:flex;flex-direction:column;gap:3px;border-right:1px solid var(--line)}
+.brand{font-weight:700;padding:0 12px 16px}.brand span{color:var(--muted);font-weight:400;font-size:13px}
+.menu a{display:flex;align-items:center;gap:11px;padding:9px 12px;border-radius:10px;color:var(--muted);font-weight:550;text-decoration:none}.menu a:hover{color:var(--ink);background:color-mix(in srgb,var(--muted) 10%,transparent)}
+.menu a.on{color:var(--accent);background:color-mix(in srgb,var(--accent) 13%,transparent)}.menu .gear{margin-top:auto}
+svg{width:21px;height:21px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.badge{display:inline-block;min-width:22px;padding:0 6px;border-radius:11px;font-size:12px;line-height:20px;font-weight:650;text-align:center;vertical-align:2px;color:var(--muted);background:color-mix(in srgb,var(--muted) 18%,transparent)}.badge.warn{color:var(--warn);background:color-mix(in srgb,var(--warn) 17%,transparent)}.menu .badge{margin-left:auto}
+.top{display:flex;justify-content:space-between;align-items:flex-end;gap:12px 20px;flex-wrap:wrap;margin-bottom:18px}.gear.small{display:none}
+.periods,.segbar{display:inline-flex;gap:2px;padding:3px;border-radius:11px;background:color-mix(in srgb,var(--muted) 14%,transparent)}
+.periods a,.segbar button{all:unset;box-sizing:border-box;cursor:pointer;padding:6px 14px;border-radius:8px;color:var(--muted);font-size:14px;font-weight:550;white-space:nowrap}
+.periods a:hover,.segbar button:hover{color:var(--ink)}.periods a.on,.segbar button[aria-pressed=true]{background:var(--card);color:var(--ink);box-shadow:0 1px 3px rgba(0,0,0,.16)}
+.periods a:focus-visible,.segbar button:focus-visible,.fold button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.segbar{max-width:100%;overflow-x:auto;scrollbar-width:none;margin-bottom:14px}.js>.seg>h3{display:none}
+.tiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:16px}
+.tile{display:flex;flex-direction:column;min-width:0;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px;color:var(--ink)}.tile:hover{border-color:var(--accent);text-decoration:none}
+.tile .t{font-weight:550;font-size:14px}.tile .n{font-size:28px;line-height:1.3;font-weight:700;letter-spacing:-.02em}.tile .muted{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.spark{display:flex;align-items:flex-end;gap:2px;height:32px;margin-top:auto;padding-top:10px}.spark i{flex:1;min-width:0;min-height:1px;border-radius:2px 2px 0 0;opacity:.8}
+.home{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:16px}.head{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:4px}.head h2{margin:0}
+.line{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--line)}.line .tag{margin:0}.go{display:inline-block;margin-top:10px;font-weight:550}
+.group{margin-top:16px}.group h3{margin:0}.group .why{font-size:13px;margin:0 0 4px}
+.flag{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:9px 0 9px 12px;border-bottom:1px solid var(--line);box-shadow:inset 3px 0 0 -0px var(--warn)}.flag>div{min-width:0;overflow-wrap:anywhere}.flag.off{box-shadow:none;padding-left:0}.again{color:var(--warn)}
+.clear{flex:none}.clear button{margin:0;padding:6px 12px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-size:13px}.clear button:hover{border-color:var(--accent)}
+.group details,.card>details{margin-top:8px}.help{margin:-4px 0 12px}.help p{margin:4px 0 0;color:var(--muted);max-width:75ch}
+.split{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:0 32px}.aside .chart{margin-top:0}
+.filters,.unfold{display:none}.note{margin:0 0 12px}.gear svg{display:block}
+@media (max-width:1100px){.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}.home,.split{grid-template-columns:minmax(0,1fr);gap:0}.aside{order:-1}}
+@media (max-width:820px){
+.app{display:block}.content{padding:16px 14px calc(84px + env(safe-area-inset-bottom))}#stale{margin:12px 14px 0}
+.menu{position:fixed;z-index:9;top:auto;bottom:0;left:0;right:0;height:auto;flex-direction:row;gap:0;padding:5px 4px calc(5px + env(safe-area-inset-bottom));background:var(--card);border:0;border-top:1px solid var(--line)}
+.brand,.menu .gear{display:none}.menu a{position:relative;flex:1 1 0;min-width:0;flex-direction:column;gap:2px;padding:6px 0;font-size:11px;line-height:15px}.menu a.on{background:none}
+.menu .badge{position:absolute;top:0;left:50%;margin-left:6px;min-width:18px;padding:0 5px;font-size:10.5px;line-height:16px;background:var(--line);color:var(--ink)}.menu .badge.warn{background:var(--warn);color:var(--card)}
+.top{position:relative;margin-bottom:14px}.top>div:first-child{padding-right:48px}h1{font-size:23px}.gear.small{display:block;position:absolute;top:0;right:0;padding:10px;margin:-6px -4px 0 0;color:var(--muted)}
+.periods{display:flex;width:100%}.periods a{flex:1;text-align:center;padding:8px 0}.segbar{display:flex}.segbar button{flex:1 0 auto;text-align:center;padding:9px 8px;font-size:13.5px}
+.tiles{gap:10px;margin-bottom:12px}.tile{padding:12px}.tile .t{font-size:13px}.tile .n{font-size:23px}.spark{height:26px;padding-top:8px}
+.card{padding:16px 14px;margin-bottom:12px}.aside{display:none}.clear button{min-height:40px;padding:6px 14px}}
+@media (max-width:640px){
+.tools input{flex:1 1 0;max-width:none}.tools input,.tools select{height:42px;font-size:16px}.tools button{height:42px}.tools .filters{display:block}
+.tools select{flex:1 1 100%;max-width:none}.tools:not(.open) select,.tools:not(.open) .bysort{display:none}.tools.open .bysort{display:block}.tools.open select.bysort{flex:1 1 60%}.count{margin:0;flex-basis:100%}.more{height:44px;margin-top:10px}
+.tbl:not(details .tbl){border:0;border-radius:0;overflow:visible}
+.tbl:not(details .tbl) :is(table,tbody){display:block}.tbl:not(details .tbl) thead{display:none}
+.tbl:not(details .tbl) tr{position:relative;display:grid;grid-template-columns:1fr 1fr;gap:10px 14px;border-bottom:1px solid var(--line);padding:12px 0}
+.tbl:not(details .tbl) td{display:block;border:0;padding:0;text-align:left;white-space:normal;min-width:0;overflow-wrap:anywhere}
+.tbl:not(details .tbl) td:first-child{grid-column:1/-1;font-size:15px}
+.tbl:not(details .tbl) td:not(:first-child)[data-label]::before{content:attr(data-label);display:block;color:var(--muted);font-size:12px}
+.tbl:not(details .tbl) .fact{white-space:normal}
+.tbl:not(details .tbl) .fold tr{padding-right:30px;cursor:pointer}
+.tbl:not(details .tbl) .fold tr:not(.open){grid-template-columns:minmax(0,1fr) auto;gap:1px 12px}
+.tbl:not(details .tbl) .fold tr:not(.open) td{display:none}
+.tbl:not(details .tbl) .fold tr:not(.open) td:first-child{display:block;grid-area:1/1}
+.tbl:not(details .tbl) .fold tr:not(.open) td.lead{display:block;grid-area:1/2;font-weight:600;font-variant-numeric:tabular-nums;text-align:right;max-width:42vw}
+.tbl:not(details .tbl) .fold tr:not(.open) td.sub2{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;overflow:hidden;grid-area:2/1/3/3;color:var(--muted);font-size:13px}
+.tbl:not(details .tbl) .fold tr:not(.open) td:is(.lead,.sub2)[data-label]::before{content:none}
+.fold tr:not(.open) td.lead br,.fold tr:not(.open) td.lead br+*{display:none}
+.unfold{all:unset;display:block;position:absolute;right:-10px;top:2px;width:40px;height:44px;cursor:pointer;color:var(--muted);text-align:center;line-height:40px;font-size:20px}.fold .open .unfold{transform:rotate(90deg)}}
 """
 
 
 def page(title, body, live=False):
-    script, mark = ('<script src="/live.js" defer></script>', " data-live") if live else ("", "")
+    script, mark = ('<script src="/live.js" defer></script>', ' data-live class="app"') if live else ("", ' class="plain"')
     if live:
         body = '<div id="stale" class="err" hidden>This page could not update just now, so it may be out of date. It keeps trying. If this stays, reload the page.</div>' + body
-    return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>{E(title)}</title><style>{CSS}</style>{script}</head><body><main{mark}>{body}</main></body></html>"""
+
+
+def svg(path):
+    return f'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="{path}"/></svg>'
+
+
+# The sections of the report: name in the address -> (title, icon)
+VIEWS = {
+    "home": ("Home", svg("M4 11l8-7 8 7v8a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1z")),
+    "devices": ("Devices", svg("M3 5h13v9H3zM6 18h6M9 14v4M18 9h3v10h-4v-3")),
+    "plex": ("Plex", svg("M4 5h16v14H4zM10 9l5 3-5 3z")),
+    "firewall": ("Firewall", svg("M12 3l8 3v6c0 5-3.500 7.500-8 9-4.500-1.500-8-4-8-9V6zM9 12l2 2 4-4")),
+    "ads": ("Ads", svg("M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM5.700 5.700l12.600 12.600")),
+    "traffic": ("Traffic", svg("M8 20V5M4 9l4-4 4 4M16 4v15M12 15l4 4 4-4")),
+}
+GEAR = svg("M4 7h9M17 7h3M4 17h3M11 17h9M15 4.500v5M9 14.500v5")
+
+
+def view_link(r, view, text, cls="", extra=""):
+    """text must already be escaped."""
+    return f'<a href="/?view={view}&amp;period={r["period"]}"{f" class={chr(34)}{cls}{chr(34)}" if cls else ""}{extra}>{text}</a>'
+
+
+def frame(r, view, title, sub, body, home=True):
+    """A page with the section menu: down the side on a computer, along the bottom on a phone."""
+    counts = {"home": len(look(r)["shown"]), "devices": len(r["unnamed"])}
+    menu = ""
+    for k, (name, icon) in VIEWS.items():
+        n = counts.get(k)
+        badge = f'<span class="badge{" warn" if k == "home" else ""}">{n}</span>' if n else ""
+        menu += view_link(r, k, f"{icon}<span>{name}</span>{badge}", "on" if k == view else "", ' aria-current="page"' if k == view and home else "")
+    if home:
+        right = '<div class="periods" role="group" aria-label="Period">' + "".join(
+            f'<a href="/?view={view}&amp;period={k}"{" class=on aria-current=true" if k == r["period"] else ""}>{k}</a>' for k in PERIODS) + "</div>"
+        back = ""
+    else:
+        right, back = "", view_link(r, view, "&larr; Back", "back", " data-back")
+    last = f'Updated {ago(STATUS["last_run"], r["now"])}' if STATUS["last_run"] else "Waiting for first update"
+    foot = (f'<footer>{last}; refreshes every minute. Read-only: it cannot change your firewall. Keeps {KEEP_DAYS} days.'
+            f'<br>{geo_note()}</footer>')
+    return page(title, f'<nav class="menu" aria-label="Sections"><div class="brand">Network Report <span>v{VERSION}</span></div>{menu}'
+                f'<a class="gear" href="/setup">{GEAR}<span>Settings</span></a></nav>'
+                f'<div class="content"><header class="top"><div>{back}<h1>{E(title)}</h1><p class="sub">{sub}</p></div>{right}'
+                f'<a class="gear small" href="/setup" aria-label="Settings">{GEAR}</a></header>{body}{foot}</div>', live=True)
+
+
+def intro(short, more=""):
+    """One line about a section, with the longer explanation folded away."""
+    return f'<p class="why">{short}</p>' + (f'<details class="help"><summary>How to read this</summary><p>{more}</p></details>' if more else "")
+
+
+def tabs(*parts):
+    """parts is [(name, html)]. live.js shows one at a time; without it they follow each other."""
+    return '<div class="segs">' + "".join(f'<div class="seg" id="{E(name.replace(" ", "-"))}" data-seg="{E(name)}"><h3>{E(name)}</h3>{html_}</div>' for name, html_ in parts) + "</div>"
+
+
+def split(main, side):
+    """A table with its chart beside it. A phone leaves the chart out: the table has the same numbers."""
+    return f'<div class="split"><div>{main}</div><div class="aside">{side}</div></div>' if side else main
+
+
+def spark(values, cls="s1"):
+    top = max(values, default=0)
+    return f'<div class="spark" aria-hidden="true">' + "".join(f'<i class="{cls}" style="height:{100 * v / top:.1f}%"></i>' for v in values) + "</div>" if top else '<div class="spark"></div>'
 
 
 # ---------------------------------------------------------------- charts (plain HTML and CSS, no scripts)
@@ -1141,19 +1249,21 @@ def bar_chart(title, rows, fmt=lambda n: f"{n:,}", cls="s1"):
     return f'<figure class="chart"><figcaption><h3>{title}</h3></figcaption><div class="hbars">{body}</div></figure>'
 
 
-def render_trends(r):
+def trend(r, which):
     t = r["trends"]
     each = "hour" if t["size"] == 3600 else "day"
-    return ('<section class="card charts"><h2>Charts</h2><p class="why">Hover over or tap a column for its numbers.</p><div class="pair">'
-            + time_chart(r, f"Blocked attempts per {each}", "From the internet. Mostly automated scanning; a steady level is normal.",
-                         t["starts"], [("Blocked", "s1", t["blocked"])])
-            + time_chart(r, f"Name lookups per {each}", "Every site or service your devices asked for.",
+    if which == "firewall":
+        fig = time_chart(r, f"Blocked attempts per {each}", "Mostly automated scanning; a steady level is normal.", t["starts"], [("Blocked", "s1", t["blocked"])])
+    elif which == "ads":
+        fig = time_chart(r, f"Name lookups per {each}", "Every site or service your devices asked for.",
                          t["starts"], [("Allowed", "s1", t["dns_allowed"]), ("Ads and trackers blocked", "s2", t["dns_blocked"])])
-            + time_chart(r, f"Internet data per {each}", "Sent and received by all devices. Added after each hour ends.",
+    elif which == "traffic":
+        fig = time_chart(r, f"Internet data per {each}", "Sent and received by all devices. Added after each hour ends.",
                          t["flow_starts"], [("Data", "s1", t["data"])], fmt_bytes, short_bytes, "No traffic totals yet. These fill in once an hour.")
-            + time_chart(r, f"Remote Plex connections per {each}", "One person streaming can open many connections.",
+    else:
+        fig = time_chart(r, f"Remote connections per {each}", "One person streaming can open many connections.",
                          t["starts"], [("Connections", "s1", t["plex"])], empty="No one connected to Plex from the internet in this period.")
-            + "</div></section>")
+    return f'<section class="card charts">{fig}</section>'
 
 
 TOR_PORTS = {p for p, what in RISKY_OUTBOUND.items() if what == "the Tor network"}
@@ -1196,12 +1306,10 @@ def render_unnamed(r):
                      Cell(f'<div class="fact">{"<br>".join(did)}</div>', r["dev_bytes"].get(ip, 0) if d["current"] else 0),
                      Cell(f'<div class="fact">First {fmt_time(d["first_seen"], off)}<br><span class="muted">Last {ago(d["last_seen"], now)}</span></div>', d["first_seen"]),
                      f'<a href="/setup?{E(urllib.parse.urlencode({"add": mac}))}#names" class="fact">Name it</a>'])
-    n = len(rows)
-    return ('<section class="card"><h2>Unidentified devices' + (f' <span class="ver">{n}</span>' if n else "") + '</h2>'
-            '<p class="why">Devices on your network that have no name yet, newest first. A new device appears here within about a minute or two, and leaves the list once it has a name. '
-            '"Acts like" is a guess from the names it looks up. To work out which is which, turn a device\'s Wi-Fi off, wait about 20 minutes, and see which one stops being connected.</p>'
-            + table([Col("Probably", "Status"), Col("Address and maker", "Maker"), Col("Clues", sort=False), Col("Talks to most", sort=False), "Activity", "Seen", ""], rows,
-                    "Every device seen in this period has a name.") + "</section>")
+    return (intro("Devices with no name yet, newest first.", 'A new device appears here within a minute or two, and leaves the list once it has a name. '
+                  '"Acts like" is a guess from the names it looks up. To work out which is which, turn a device\'s Wi-Fi off, wait about 20 minutes, and see which one stops being connected.')
+            + table([Col("Probably", "Status"), Col("Address and maker", "Maker", show="sub"), Col("Clues", sort=False), Col("Talks to most", sort=False), "Activity", "Seen", Col("", show="lead")], rows,
+                    "Every device seen in this period has a name."))
 
 
 ITEM = re.compile(r"(\d{1,12})\|((?:in|out)\|[0-9a-f:.]+\|[0-9a-f:.]+\|\d{1,5}|dns\|[0-9a-f:.]+|new\|[0-9a-f:]{17})")
@@ -1226,108 +1334,94 @@ def cleared_text(r, item):
     return "New device joined: " + (f'{dev_name(r, ip)} <span class="muted">({E(a[0])})</span>' if ip else E(a[0]))
 
 
-def render_report(r):
-    cfg, now, off = r["cfg"], r["now"], r["offset"]
-    nav = "".join(f'<a href="?period={k}" class="{"on" if k == r["period"] else ""}">{k}</a>' for k in PERIODS)
-    out = [f'<div class="top"><div><h1>Network Report <span class="ver">v{VERSION}</span></h1><p class="sub">What happened on your home network in {r["label"]}.</p></div><nav>{nav}</nav></div>']
+def look(r):
+    """What is worth a look: {'groups': [(title, advice, [row html])], 'shown': [(item, seen)], 'tor': [...]}. Worked out once per page."""
+    if "look" in r:
+        return r["look"]
+    now, off, shown = r["now"], r["offset"], []
 
-    if STATUS["errors"]:
-        items = "".join(f"<li><b>{E(k)}:</b> {E(v)}</li>" for k, v in STATUS["errors"].items())
-        out.append(f'<div class="err">Some information could not be read. Sections that use it may be empty.<ul>{items}</ul>'
-                   f'"Permission denied" from OPNsense means the report user in OPNsense needs that permission added. <a href="/setup">Settings</a></div>')
-    if now - r["first_run"] < r["secs"]:
-        out.append(f'<p class="muted">Collecting since {fmt_time(r["first_run"], off)}. Totals cover only that time.</p>')
-
-    if not netinfo.GEO["month"]:
-        out.append(f'<div class="err">Owners and locations are not available yet. {geo_note(credit=False)}</div>')
-
-    # summary tiles
-    wt, dt = r["wan_total"], r["dns_tot"]
-    tor = [x for x in r["risky"] if umbrel_tor(r, x)]
-    risky = [x for x in r["risky"] if not umbrel_tor(r, x)]
-    flags = len({x["src"] for x in r["bypass"]}) + len(risky) + len(r["other_in"]) + len(r["new_devs"])
-    out.append('<div class="tiles">'
-               f'<div class="tile"><div class="n">{wt["n"]:,}</div><div class="t">attempts from the internet blocked, from {wt["s"]:,} addresses</div></div>'
-               f'<div class="tile"><div class="n">{dt["b"]:,}</div><div class="t">ad &amp; tracker lookups blocked, out of {dt["t"]:,} lookups</div></div>'
-               f'<div class="tile"><div class="n">{len(r["plex_visitors"])}</div><div class="t">internet addresses connected to Plex</div></div>'
-               f'<div class="tile"><div class="n" style="color:{"var(--warn)" if flags else "var(--ok)"}">{flags}</div><div class="t">things worth a look</div></div>'
-               '</div>')
-
-    out.append(render_trends(r))
-
-    # worth a look
-    items, shown = [], []
-
-    def flag(item, seen, text):
+    def row(item, seen, text, detail):
         shown.append((item, seen))
         if item in r["cleared"]:
-            text += f' <b>Happened again since you cleared it {ago(r["cleared"][item]["ts"], now)}.</b>'
-        items.append(f'<div class="flag"><div>{text}</div>{clear_form(r, "clear", [(item, seen)], "Clear")}</div>')
+            detail += f' <b class="again">Happened again since you cleared it {ago(r["cleared"][item]["ts"], now)}.</b>'
+        return f'<div class="flag"><div>{text}<div class="muted">{detail}</div></div>{clear_form(r, "clear", [(item, seen)], "Clear")}</div>'
 
-    for x in r["other_in"]:
-        flag(f'in|{x["src"]}|{x["dst"]}|{x["dport"]}', x["last"], f'<b>Something other than Plex was let in from the internet:</b> {net_inline(r, x["src"])} → {E(x["dst"])} port {x["dport"]} '
-                     f'({x["n"]} times, last {ago(x["last"], now)}). Rule: {E(x["label"] or "unknown")}. If you did not set up a port forward for this, look at it in OPNsense.')
-    for x in risky:
-        flag(f'out|{x["src"]}|{x["dst"]}|{x["dport"]}', x["last"], f'{dev_name(r, x["src"])} connected to {net_inline(r, x["dst"])} on port {x["dport"]}: {E(RISKY_OUTBOUND.get(x["dport"], ""))}. '
-                     f'{x["n"]} times, last {ago(x["last"], now)}. Unusual for a home device; worth checking what it is doing.')
+    came_in = [row(f'in|{x["src"]}|{x["dst"]}|{x["dport"]}', x["last"], f'{net_inline(r, x["src"])} &rarr; {E(x["dst"])} port {x["dport"]}',
+                   f'{times(x["n"]).capitalize()}, last {ago(x["last"], now)}. Rule: {E(x["label"] or "unknown")}.') for x in r["other_in"]]
+    risky = [row(f'out|{x["src"]}|{x["dst"]}|{x["dport"]}', x["last"], f'{dev_name(r, x["src"])} &rarr; {net_inline(r, x["dst"])}',
+                 f'Port {x["dport"]}: {E(RISKY_OUTBOUND.get(x["dport"], ""))}. {times(x["n"]).capitalize()}, last {ago(x["last"], now)}.')
+             for x in r["risky"] if not umbrel_tor(r, x)]
     by_src = {}
     for x in r["bypass"]:
         by_src.setdefault(x["src"], []).append(x)
+    skips = []
     for src, xs in by_src.items():
         servers = ", ".join(f"{owner_name(ip)} {ip}".strip() for ip in sorted({x["dst"] for x in xs}))
-        flag(f"dns|{src}", r["skipped_dns"][src], f'{dev_name(r, src)} asked an outside DNS server ({E(servers)}) instead of your firewall. '
-                     f'Those lookups skip your ad blocking. {sum(x["n"] for x in xs):,} times, last {ago(max(x["last"] for x in xs), now)}. '
-                     'Usually harmless: common for TVs, streaming boxes and servers.')
-    for d in r["new_devs"]:
-        flag(f'new|{d["mac"]}', d["first_seen"], f'New device joined: {dev_name(r, d["ip"])} '
-                     f'<span class="muted">({E(d["mac"])}, first seen {fmt_time(d["first_seen"], off)})</span>. If you do not recognize it, check your Wi-Fi password.')
+        skips.append(row(f"dns|{src}", r["skipped_dns"][src], dev_name(r, src),
+                         f'Asked {E(servers)}, {times(sum(x["n"] for x in xs))}, last {ago(max(x["last"] for x in xs), now)}.'))
+    new = [row(f'new|{d["mac"]}', d["first_seen"], dev_name(r, d["ip"]), f'{E(d["mac"])}, first seen {fmt_time(d["first_seen"], off)}.') for d in r["new_devs"]]
+    groups = [("Let in from the internet, other than Plex", "If you did not set up a port forward for this, look at the rule in OPNsense.", came_in),
+              ("Risky connections going out", "Unusual for a home device; worth checking what it is doing.", risky),
+              ("New devices", "If you do not recognize one, change your Wi-Fi password.", new),
+              ("Skipping your ad blocking", "They asked an outside DNS server instead of your firewall. Usually harmless: common for TVs, streaming boxes and servers.", skips)]
+    r["look"] = dict(groups=[g for g in groups if g[2]], shown=shown, tor=[x for x in r["risky"] if umbrel_tor(r, x)])
+    return r["look"]
+
+
+def render_look(r, few=2):
+    now, found = r["now"], look(r)
+    shown, tor = found["shown"], found["tor"]
     gone = [x for k, x in r["cleared"].items() if k not in dict(shown)]
-    if len(shown) > 1:
-        items.append(clear_form(r, "clear", shown, "Clear all"))
-    if not items and gone:
-        items.append('<div class="okmsg">Nothing new since you cleared this list.</div>')
-    elif not items:
-        items.append('<div class="okmsg">Nothing unusual found: no unexpected incoming connections, no risky outgoing connections, and no new devices.</div>')
+    out = []
+    for title, advice, rows in found["groups"]:
+        most = few if len(rows) > few + 1 else len(rows)
+        out.append(f'<div class="group"><h3>{title} <span class="ver">{len(rows)}</span></h3><p class="why">{advice}</p>' + "".join(rows[:most])
+                   + (f'<details data-key="{E(title)}"><summary>Show {len(rows) - most} more</summary>{"".join(rows[most:])}</details>' if rows[most:] else "") + "</div>")
+    if not shown:
+        out.append('<div class="okmsg">' + ("Nothing new since you cleared this list." if gone else
+                   "All clear: no unexpected incoming connections, no risky outgoing connections, and no new devices.") + "</div>")
     for src in dict.fromkeys(x["src"] for x in tor):
         xs = [x for x in tor if x["src"] == src]
-        items.append(f'<div class="okmsg">{dev_name(r, src)} used <b>Umbrel\'s built-in Tor</b>: {len({x["dst"] for x in xs}):,} Tor servers, last {ago(max(x["last"] for x in xs), now)}. '
-                     'Expected: umbrelOS runs this itself, for apps that can use it. Not counted as something to look at.</div>')
+        out.append(f'<details class="okmsg" data-key="tor {E(src)}"><summary>{E(dev_title(r, src))} used Umbrel\'s built-in Tor. This is expected.</summary>'
+                   f'{dev_name(r, src)} reached {len({x["dst"] for x in xs}):,} Tor servers, last {ago(max(x["last"] for x in xs), now)}. '
+                   'umbrelOS runs this itself, for apps that can use it. Not counted as something to look at.</details>')
     if gone:
-        items.append('<details><summary>Show cleared items</summary>' + "".join(
+        out.append(f'<details data-key="cleared"><summary>Show cleared items ({len(gone)})</summary>' + "".join(
             f'<div class="flag off"><div>{cleared_text(r, x["item"])} <span class="muted">(last {ago(x["seen"], now)}, cleared {ago(x["ts"], now)})</span></div>'
             f'{clear_form(r, "restore", [(x["item"], x["seen"])], "Put back")}</div>' for x in gone) + "</details>")
-    out.append('<section class="card" id="look"><h2>Worth a look</h2><p class="why">Things that are not necessarily bad, but are unusual for a home network. '
-               'Clear one once you have checked it. It comes back only if it happens again.</p>' + "".join(items) + "</section>")
+    return ('<section class="card" id="look"><div class="head"><h2>Worth a look' + (f' <span class="badge warn">{len(shown)}</span>' if shown else "") + "</h2>"
+            + (clear_form(r, "clear", shown, "Clear all") if len(shown) > 1 else "") + "</div>"
+            + ('<p class="why">Unusual, not necessarily bad. A cleared item comes back only if it happens again.</p>' if shown else "") + "".join(out) + "</section>")
 
-    out.append(render_unnamed(r))
 
-    # plex
-    with_names = bool(cfg["tautulli_url"] and cfg["tautulli_key"])
-    rows = []
-    for v in r["plex_visitors"]:
-        rows.append([*([Cell(who_cell(r, v["src"]), ", ".join(x["user"] for x in r["who"].get(v["src"], [])))] if with_names else []), *net_cells(r, v["src"]), num(v["n"]), Cell(fmt_time(v["first"], off), v["first"]),
-                     Cell(f'{fmt_time(v["last"], off)}<br><span class="muted">{ago(v["last"], now)}</span>', v["last"]),
-                     size(r["plex_bytes"].get(v["src"]))])
-    out.append('<section class="card"><h2>Plex remote access</h2>'
-               f'<p class="why">Every internet address that connected to Plex through your firewall (outside port {E(cfg["plex_port_outside"])}). '
-               'Each person streaming usually shows up as one or two addresses: their home internet, or their phone network. '
-               'If you see far more addresses than people you share with, check <b>Plex → Settings → Manage Library Access</b>.'
-               + (' Names come from who has <b>played</b> something from that address in the past year, so a person who only browsed, or whose address changed, shows no match.'
-                  if with_names else ' To see names here, connect Tautulli in <a href="/setup">Settings</a>.') + '</p>'
-               + table((["Who"] if with_names else []) + ["Address", Col("Internet provider", "Provider"), PLACE, "Connections", "First seen", "Last seen", "Data exchanged"], rows,
-                       "No one connected to Plex from the internet in this period.")
-               + "</section>")
-    if with_names:
-        users = []
-        for user, m in r["people"].items():
-            places = (["home"] if m["home"] else []) + ([f'{len(m["away"])} internet address{"es" if len(m["away"]) > 1 else ""}'] if m["away"] else [])
-            users.append([person(r, user), short_list(m["players"], 4), E(" and ".join(places)), num(m["n"]), since_cell(m["last"], now)])
-        out.append('<section class="card"><h2>Who watches your Plex</h2>'
-                   '<p class="why">Everyone who played something in this period, from Tautulli. Click a person for all their devices and addresses. '
-                   'Many devices at many addresses can mean a login is being shared, or just someone who travels.</p>'
-                   + table(["Person", "Devices", "From", "Plays", "Last played"], users, "No one played anything in this period.") + "</section>")
+def view_home(r):
+    wt, dt, t = r["wan_total"], r["dns_tot"], r["trends"]
+    busiest = f'busiest: {E(dev_title(r, r["out_by_dev"][0]["src"]))}' if r["out_by_dev"] else "fills in once an hour"
+    share = f'{100 * dt["b"] / dt["t"]:.0f}% of {short_num(dt["t"]) if dt["t"] < 10000 else f"{round(dt['t'], -3):,}"} lookups' if dt["t"] else "no lookups yet"
 
-    # devices
+    def tile(view, name, n, sub, values, cls="s1"):
+        return view_link(r, view, f'<span class="t">{name}</span><span class="n">{n}</span><span class="muted">{sub}</span>{spark(values, cls)}', "tile")
+
+    tiles = ('<div class="tiles">'
+             + tile("firewall", "Attempts blocked", f'{wt["n"]:,}', f'from {wt["s"]:,} addresses', t["blocked"])
+             + tile("ads", "Ads and trackers blocked", f'{dt["b"]:,}', share, t["dns_blocked"], "s2")
+             + tile("traffic", "Internet data", fmt_bytes(sum(b or 0 for b in r["dev_bytes"].values())), busiest, t["data"])
+             + tile("plex", "Reached your Plex", len(r["plex_visitors"]), "internet addresses", t["plex"]) + "</div>")
+
+    side = ""
+    if r["unnamed"]:
+        n = len(r["unnamed"])
+        rows = "".join(f'<div class="line"><div>{dev_name(r, d["ip"])}</div>{"<span class=" + chr(34) + "tag new" + chr(34) + ">New</span>" if d["is_new"] else ""}</div>' for d in r["unnamed"][:4])
+        side += (f'<section class="card"><div class="head"><h2>Unidentified devices <span class="badge">{n}</span></h2></div>{rows}'
+                 + f'<a class="go" href="/?view=devices&amp;period={r["period"]}#Unidentified">Identify them &rarr;</a>' + "</section>")
+    bars = bar_chart("", [(dev_link(r, x["src"]), x["b"]) for x in r["out_by_dev"][:6]], fmt_bytes)
+    if bars:
+        side += f'<section class="card"><h2>Busiest devices</h2>{bars}{view_link(r, "traffic", "See where it went &rarr;", "go")}</section>'
+    return tiles + f'<div class="home"><div>{render_look(r)}</div><div>{side}</div></div>'
+
+
+def view_devices(r):
+    now = r["now"]
     devs = []
     for ip, d in sorted(r["names"].items(), key=lambda kv: ipaddress.ip_address(kv[0])):
         dns = r["dev_dns"].get(ip)
@@ -1335,66 +1429,112 @@ def render_report(r):
         devs.append([dev_name(r, ip), named(kind), named(d["vendor"]), size(r["dev_bytes"].get(ip)),
                      Cell(f'{dns["t"]:,} <span class="muted">({dns["b"]:,} blocked)</span>' if dns else '<span class="muted">-</span>', dns["t"] if dns else 0, right=True),
                      Cell(ago(d["last_seen"], now) if d["last_seen"] else '<span class="muted">not seen yet</span>', d["last_seen"] or 0)])
-    out.append('<section class="card"><h2>Your devices</h2>'
-               '<p class="why">Everything seen on your home network. Click a device to see which companies it talks to and where they are. '
-               '"What it is" is a guess from the manufacturer. You can name devices yourself in <a href="/setup#names">Settings</a>.</p>'
-               + table(["Device", Col("What it is", "Type"), Col("Manufacturer", "Maker"), "Internet data", "Name lookups", "Last seen"], devs, "No devices found yet.")
-               + "</section>")
+    everything = (intro("Click a device to see which companies it talks to and where they are.",
+                        '"What it is" is a guess from the manufacturer. You can name devices yourself in <a href="/setup#names">Settings</a>.')
+                  + table(["Device", Col("What it is", "Type", show="sub"), Col("Manufacturer", "Maker"), Col("Internet data", show="lead"), "Name lookups", "Last seen"], devs, "No devices found yet."))
+    parts = [("All devices", everything), ("Unidentified", render_unnamed(r))]
+    return f'<section class="card">{tabs(*parts)}</section>'
 
-    # blocked inbound
-    charts = '<div class="pair">' + bar_chart("Most-wanted services", [(E(PORTS[p["dport"]][0]) if p["dport"] in PORTS else f'Port {p["dport"]}', p["n"]) for p in r["top_ports"]]) \
-        + bar_chart("Countries it came from", [(E(c), n) for c, n, _ in r["in_countries"]]) + "</div>"
+
+def view_plex(r):
+    cfg, now, off = r["cfg"], r["now"], r["offset"]
+    with_names = bool(cfg["tautulli_url"] and cfg["tautulli_key"])
+    rows = []
+    for v in r["plex_visitors"]:
+        rows.append([*([Cell(who_cell(r, v["src"]), ", ".join(x["user"] for x in r["who"].get(v["src"], [])))] if with_names else []), *net_cells(r, v["src"]), num(v["n"]), Cell(fmt_time(v["first"], off), v["first"]),
+                     Cell(f'{fmt_time(v["last"], off)}<br><span class="muted">{ago(v["last"], now)}</span>', v["last"]),
+                     size(r["plex_bytes"].get(v["src"]))])
+    provider = Col("Internet provider", "Provider", show="" if with_names else "sub")
+    access = (intro(f'Every internet address that connected to Plex through your firewall (outside port {E(cfg["plex_port_outside"])}).',
+                    'Each person streaming usually shows up as one or two addresses: their home internet, or their phone network. '
+                    'If you see far more addresses than people you share with, check <b>Plex &rarr; Settings &rarr; Manage Library Access</b>.'
+                    + (' Names come from who has <b>played</b> something from that address in the past year, so a person who only browsed, or whose address changed, shows no match.'
+                       if with_names else ' To see names here, connect Tautulli in <a href="/setup">Settings</a>.'))
+              + table((["Who"] if with_names else []) + [Col("Address", show="sub" if with_names else ""), provider, PLACE, "Connections", "First seen", "Last seen", Col("Data exchanged", show="lead")], rows,
+                      "No one connected to Plex from the internet in this period."))
+    if not with_names:
+        return trend(r, "plex") + f'<section class="card"><h2>Remote access</h2>{access}</section>'
+    users = []
+    for user, m in r["people"].items():
+        places = (["home"] if m["home"] else []) + ([f'{len(m["away"])} internet address{"es" if len(m["away"]) > 1 else ""}'] if m["away"] else [])
+        users.append([person(r, user), short_list(m["players"], 4), E(" and ".join(places)), num(m["n"]), since_cell(m["last"], now)])
+    people = (intro("Everyone who played something in this period, from Tautulli. Click a person for all their devices and addresses.",
+                    "Many devices at many addresses can mean a login is being shared, or just someone who travels.")
+              + table(["Person", Col("Devices", show="sub"), "From", Col("Plays", show="lead"), "Last played"], users, "No one played anything in this period."))
+    return f'<section class="card">{tabs(("Who watches", people), ("Remote access", access))}</section>' + trend(r, "plex")
+
+
+def view_firewall(r):
+    now = r["now"]
     ports = [[port_cell(p["dport"], p["proto"]), num(p["n"]), num(p["s"])] for p in r["top_ports"]]
     srcs = [[*net_cells(r, s["src"]), num(s["n"]), num(s["p"]), since_cell(s["last"], now)] for s in r["top_sources"]]
-    out.append('<section class="card"><h2>Blocked from the internet</h2>'
-               '<p class="why">Automated scanners knock on every address on the internet all day, looking for anything left open. '
-               'All of these were blocked. Nothing to do here; it shows the firewall doing its job.</p>' + charts
-               + '<h3>What they were looking for</h3>' + table(["Service", "Attempts", "Addresses"], ports, "Nothing blocked in this period.")
-               + '<h3>Who knocked the most</h3>' + table(["Address", Col("Owner of the address", "Owner"), PLACE, "Attempts", "Ports tried", "Last"], srcs, "Nothing blocked in this period.")
-               + '<h3>Where they came from</h3><p class="why">Attackers usually rent or hijack computers in other countries, so this is where the computer is, not who is behind it.</p>'
-               + table(["Country", "Attempts", "Addresses"], [[E(c), num(n), num(k)] for c, n, k in r["in_countries"]], NO_GEO)
-               + "</section>")
+    lead = Col("Attempts", show="lead")
+    return trend(r, "firewall") + '<section class="card">' + tabs(
+        ("Looking for", intro("What scanners were hoping to find open.", "Automated scanners knock on every address on the internet all day, looking for anything left open. "
+                              "All of these were blocked. Nothing to do here; it shows the firewall doing its job.")
+         + split(table(["Service", lead, "Addresses"], ports, "Nothing blocked in this period."),
+                 bar_chart("Most-wanted services", [(E(PORTS[p["dport"]][0]) if p["dport"] in PORTS else f'Port {p["dport"]}', p["n"]) for p in r["top_ports"]]))),
+        ("Who knocked", intro("The addresses that tried the most. All were blocked.")
+         + table(["Address", Col("Owner of the address", "Owner", show="sub"), PLACE, lead, "Ports tried", "Last"], srcs, "Nothing blocked in this period.")),
+        ("Countries", intro("Where the computer is, not who is behind it.", "Attackers usually rent or hijack computers in other countries.")
+         + split(table(["Country", lead, "Addresses"], [[E(c), num(n), num(k)] for c, n, k in r["in_countries"]], NO_GEO),
+                 bar_chart("Countries it came from", [(E(c), n) for c, n, _ in r["in_countries"]])))) + "</section>"
 
-    # trackers
+
+def view_ads(r):
     tb = [[*dom_cells(r, x["domain"]), num(x["n"]), num(x["c"])] for x in r["top_blocked"]]
     bd = []
     for x in r["blocked_by_dev"]:
         pct = 100 * x["b"] / x["t"] if x["t"] else 0
         bd.append([dev_name(r, x["client"]), num(x["b"]), Cell(f"{pct:.0f}%", round(pct, 3), right=True),
                    dom_inline(r, r["dev_top_blocked"].get(x["client"], []))])
-    out.append('<section class="card"><h2>Ads &amp; trackers blocked</h2>'
-               '<p class="why">Devices that tried to reach advertising or tracking companies. The firewall answered "nothing there", so nothing was sent. '
-               'A device with a high share of blocked lookups (smart TVs often are) is mostly phoning home to advertisers.</p>'
-               + bar_chart("Devices with the most blocked", [(dev_link(r, x["client"]), x["b"]) for x in r["blocked_by_dev"]], cls="s2")
-               + '<h3>Most blocked</h3>' + table(["Tracker / ad domain", BELONGS, "Times blocked", "Devices"], tb, "Nothing blocked yet.")
-               + '<h3>By device</h3>' + table(["Device", "Blocked", "Share of its lookups", Col("Mostly", sort=False)], bd, "Nothing blocked yet.")
-               + "</section>")
+    return trend(r, "ads") + '<section class="card">' + tabs(
+        ("By device", intro("Which devices tried to reach advertisers and trackers.", 'The firewall answered "nothing there", so nothing was sent. '
+                            "A device with a high share of blocked lookups (smart TVs often are) is mostly phoning home to advertisers.")
+         + split(table(["Device", Col("Blocked", show="lead"), "Share of its lookups", Col("Mostly", sort=False)], bd, "Nothing blocked yet."),
+                 bar_chart("Devices with the most blocked", [(dev_link(r, x["client"]), x["b"]) for x in r["blocked_by_dev"]], cls="s2"))),
+        ("Most blocked", intro("The advertising and tracking names blocked most often.")
+         + table(["Tracker / ad domain", BELONGS, Col("Times blocked", show="lead"), "Devices"], tb, "Nothing blocked yet."))) + "</section>"
 
-    # outbound
+
+def view_traffic(r):
     ob = []
     for x in r["out_by_dev"]:
         dests = "<br>".join(f'{net_inline(r, ip)} <span class="muted">{fmt_bytes(b)}</span>' for ip, b in r["out_dest"].get(x["src"], []))
         doms = dom_inline(r, r["top_domains"].get(x["src"], []))
         ob.append([dev_name(r, x["src"]), size(x["b"]), num(x["d"]), dests, doms])
-    out.append('<section class="card"><h2>What is leaving the house</h2>'
-               '<p class="why">Which devices used the internet the most (data sent and received), where that data went, and what they looked up most. '
-               'Look for a device that has no reason to be busy, like a camera or printer near the top.</p>'
-               + '<div class="pair">' + bar_chart("Data by device", [(dev_link(r, x["src"]), x["b"]) for x in r["out_by_dev"]], fmt_bytes)
-               + bar_chart("Data by country", [(E(c), n) for c, n, _ in r["out_countries"]], fmt_bytes) + "</div>"
-               + table(["Device", "Data", "Internet addresses", Col("Biggest destinations", sort=False), Col("Most looked-up names", sort=False)], ob,
-                       "No traffic totals yet. These fill in once an hour.")
-               + '<h3>Which countries</h3><p class="why">Where the servers are, approximately. Big companies use servers all over the world.</p>'
-               + table(["Country", "Data", "Addresses"], [[E(c), size(n), num(k)] for c, n, k in r["out_countries"]], NO_GEO)
-               + "</section>")
+    return trend(r, "traffic") + '<section class="card">' + tabs(
+        ("By device", intro("Which devices used the internet the most, sent and received.",
+                            "Look for a device that has no reason to be busy, like a camera or printer near the top.")
+         + table(["Device", Col("Data", show="lead"), "Internet addresses", Col("Biggest destinations", sort=False), Col("Most looked-up names", sort=False)], ob,
+                 "No traffic totals yet. These fill in once an hour.")),
+        ("By country", intro("Where the servers are, approximately. Big companies use servers all over the world.")
+         + split(table(["Country", Col("Data", show="lead"), "Addresses"], [[E(c), size(n), num(k)] for c, n, k in r["out_countries"]], NO_GEO),
+                 bar_chart("Data by country", [(E(c), n) for c, n, _ in r["out_countries"]], fmt_bytes)))) + "</section>"
 
-    last = f'Updated {ago(STATUS["last_run"], now)}' if STATUS["last_run"] else "Waiting for first update"
-    out.append(f'<footer>{last}, and this page updates itself every minute. Traffic totals are added once an hour. Read-only: this app cannot change anything on your firewall. '
-               f'Keeps {KEEP_DAYS} days of history. <a href="/setup">Settings</a><br>{geo_note()}</footer>')
-    return page("Network Report", "".join(out), live=True)
+
+def render_report(r, view):
+    """One section of the report. An unknown name shows Home."""
+    now = r["now"]
+    pages = {"home": (view_home, "What happened on your home network"), "devices": (view_devices, "Everything seen on your home network"),
+             "plex": (view_plex, "Who reached your Plex server"), "firewall": (view_firewall, "What the internet tried, and was blocked"),
+             "ads": (view_ads, "Ads and trackers blocked"), "traffic": (view_traffic, "What is leaving the house")}
+    view = view if view in pages else "home"
+    build, sub = pages[view]
+    notes = ""
+    if STATUS["errors"]:
+        items = "".join(f"<li><b>{E(k)}:</b> {E(v)}</li>" for k, v in STATUS["errors"].items())
+        notes += (f'<div class="err">Some information could not be read. Sections that use it may be empty.<ul>{items}</ul>'
+                  f'"Permission denied" from OPNsense means the report user in OPNsense needs that permission added. <a href="/setup">Settings</a></div>')
+    if now - r["first_run"] < r["secs"]:
+        notes += f'<p class="muted note">Collecting since {fmt_time(r["first_run"], r["offset"])}. Totals cover only that time.</p>'
+    if not netinfo.GEO["month"]:
+        notes += f'<div class="err">Owners and locations are not available yet. {geo_note(credit=False)}</div>'
+    return frame(r, view, VIEWS[view][0] if view != "home" else "Network Report", f'{sub}, {r["label"]}', notes + build(r))
 
 
 PLACE = Col("Approximate location", "Country")
-OWNER = Col("Owner", "Owner")
+OWNER = Col("Owner", "Owner", show="sub")
 BELONGS = Col("Belongs to", "Owner")
 NO_GEO = "No location information yet."
 
@@ -1418,9 +1558,8 @@ def facts(pairs):
     return "<dl>" + "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in pairs if v) + "</dl>"
 
 
-def detail_page(r, title, sub, body):
-    nav = f'<nav><a href="/?period={r["period"]}">Back to report</a></nav>'
-    return page(title, f'<div class="top"><div><h1>{E(title)}</h1><p class="sub">{sub}</p></div>{nav}</div>{body}<footer>{geo_note()}</footer>', live=True)
+def detail_page(r, view, title, sub, body):
+    return frame(r, view, title, sub, body, home=False)
 
 
 def card(title, why, body):
@@ -1453,21 +1592,23 @@ def render_device(r, ip):
         ("Address", E(ip)), ("Hardware address", E(mac) + (" (private: made up by the device, so the maker is hidden)" if mac and netinfo.is_private_mac(mac) else "")),
         ("First seen", fmt_time(d["first_seen"], off) if d["first_seen"] else ""), ("Last seen", ago(d["last_seen"], now) if d["last_seen"] else ""),
         ("Location", "In your home, on your network")]))
-    body += card("Companies it talks to", "Who owns the internet addresses this device exchanged data with. Hosting companies such as Amazon, Google, "
-                 "Cloudflare and Akamai carry traffic for thousands of other services.",
-                 table(["Owner", "Data", "Addresses", "Countries"], own, "No traffic totals for this device yet. These fill in once an hour."))
-    body += card("Biggest destinations", "Data sent and received.",
-                 table(["Address", OWNER, PLACE, "Data"], [[*net_cells(r, x["dst"]), size(x["b"])] for x in dests[:MOST_ROWS]], "Nothing yet."))
-    body += card("Names it looked up", "The websites and services it asked for. Lookups that skip your firewall do not show here.",
-                 table(["Name", BELONGS, "Times"], [[*dom_cells(r, x["domain"]), num(x["n"])] for x in doms], "Nothing yet."))
-    body += card("Blocked ads and trackers", "What your ad blocking stopped on this device.",
-                 table(["Name", BELONGS, "Times"], [[*dom_cells(r, x["domain"]), num(x["n"])] for x in blocked], "Nothing blocked in this period."))
+    parts = [
+        ("Companies", intro("Who owns the internet addresses this device exchanged data with.", "Hosting companies such as Amazon, Google, "
+                            "Cloudflare and Akamai carry traffic for thousands of other services.")
+         + table(["Owner", Col("Data", show="lead"), "Addresses", "Countries"], own, "No traffic totals for this device yet. These fill in once an hour.")),
+        ("Destinations", intro("The addresses it sent the most data to and from.")
+         + table(["Address", OWNER, PLACE, Col("Data", show="lead")], [[*net_cells(r, x["dst"]), size(x["b"])] for x in dests[:MOST_ROWS]], "Nothing yet.")),
+        ("Lookups", intro("The websites and services it asked for. Lookups that skip your firewall do not show here.")
+         + table(["Name", BELONGS, Col("Times", show="lead")], [[*dom_cells(r, x["domain"]), num(x["n"])] for x in doms], "Nothing yet.")),
+        ("Blocked", intro("Ads and trackers your ad blocking stopped on this device.")
+         + table(["Name", BELONGS, Col("Times", show="lead")], [[*dom_cells(r, x["domain"]), num(x["n"])] for x in blocked], "Nothing blocked in this period."))]
     if dns:
-        body += card("Outside DNS servers", "This device sometimes asks these servers for names, which skips your ad blocking.",
-                     table(["Address", OWNER, PLACE, "Times", "Last"],
-                           [[*net_cells(r, x["dst"]), num(x["n"]), since_cell(x["last"], now)] for x in dns], ""))
+        parts.append(("Outside DNS", intro("This device sometimes asks these servers for names, which skips your ad blocking.")
+                      + table(["Address", OWNER, PLACE, Col("Times", show="lead"), "Last"],
+                              [[*net_cells(r, x["dst"]), num(x["n"]), since_cell(x["last"], now)] for x in dns], "")))
+    body += f'<section class="card"><h2>What it does online</h2>{tabs(*parts)}</section>'
     title = dev_title(r, ip)
-    return detail_page(r, title, f'{E(ip) + ", " if title != ip else ""}{r["label"]}', body)
+    return detail_page(r, "devices", title, f'{E(ip) + ", " if title != ip else ""}{r["label"]}', body)
 
 
 def render_person(r, user):
@@ -1490,10 +1631,10 @@ def render_person(r, user):
                       [[f'<b>{E(x["player"]) or "unknown"}</b>', named(x["platform"]), num(x["n"]), num(x["a"]), since_cell(x["last"], now)] for x in devs], ""))
     body += card("Addresses", "Where they played from in the past year. Phones and some internet providers change address often. "
                  f'"Reached your Plex" is from your firewall, in {r["label"]}.',
-                 table(["Address", Col("Internet provider", "Provider"), PLACE, "Devices", "Plays", "Last played", "Reached your Plex"],
+                 table(["Address", Col("Internet provider", "Provider", show="sub"), PLACE, "Devices", Col("Plays", show="lead"), "Last played", "Reached your Plex"],
                        [[*where(x["ip"]), short_list((x["players"] or "").split(","), 4), num(x["n"]), since_cell(x["last"], now),
                          since_cell(seen[x["ip"]], now) if x["ip"] in seen else Cell('<span class="muted">-</span>', 0)] for x in ips], ""))
-    return detail_page(r, user, "Plex user, from Tautulli", body)
+    return detail_page(r, "plex", user, "Plex user, from Tautulli", body)
 
 
 def render_ip(r, ip):
@@ -1517,7 +1658,7 @@ def render_ip(r, ip):
     body += card("What it tried from the internet", "Connections this address started toward your home.",
                  table([Col("Result", "Result"), "Service", "Times", "Last"], [[named(what[x["kind"]]), port_cell(x["dport"], x["proto"]), num(x["n"]), since_cell(x["last"], now)] for x in fw],
                        "None in this period."))
-    return detail_page(r, ip, f'{E(i["owner"]) or "Internet address"}, {r["label"]}', body)
+    return detail_page(r, "firewall" if fw and not r["who"].get(ip) else "plex" if r["who"].get(ip) else "traffic", ip, f'{E(i["owner"]) or "Internet address"}, {r["label"]}', body)
 
 
 def render_domain(r, name):
@@ -1545,7 +1686,7 @@ def render_domain(r, name):
     body += card("Where its servers are", "The company here is often a hosting company, not the owner of the name. The nearest server is usually picked, so this can change.", where)
     rows = [[dev_name(r, c), num(ok.get(c, 0)), num(bl.get(c, 0))] for c in sorted(ok.keys() | bl.keys(), key=lambda c: -(ok.get(c, 0) + bl.get(c, 0)))]
     body += card("Your devices that asked for it", "How often each device looked it up.", table(["Device", "Allowed", "Blocked"], rows, "None in this period."))
-    return detail_page(r, name, f'{E(owner) or "Website or service"}, {r["label"]}', body)
+    return detail_page(r, "ads" if bl else "traffic", name, f'{E(owner) or "Website or service"}, {r["label"]}', body)
 
 
 def render_setup(cfg, msg="", ok=False):
@@ -1556,7 +1697,7 @@ def render_setup(cfg, msg="", ok=False):
                + (f'<div class="muted">{hint}</div>' if hint else "")
     fp = f'<p class="muted">Pinned OPNsense certificate fingerprint (SHA-256): {E(cfg["fingerprint"])}</p>' if cfg.get("fingerprint") else ""
     note = f'<div class="{"okmsg" if ok else "err"}">{E(msg)}</div>' if msg else ""
-    body = f"""<h1>Network Report settings <span class="ver">v{VERSION}</span></h1>
+    body = f"""<a class="back" href="/">&larr; Back to report</a><h1>Network Report settings <span class="ver">v{VERSION}</span></h1>
 <p class="sub">Connect to OPNsense with a <b>read-only</b> API key. The key is kept only on this Umbrel.</p>{note}
 <form method="post" action="/setup" class="card">
 {field("url", "OPNsense address", hint="Usually https://192.168.1.1")}
@@ -1571,7 +1712,7 @@ def render_setup(cfg, msg="", ok=False):
 <label for="names">Device names</label>
 <textarea id="names" name="names" spellcheck="false" placeholder="192.168.1.20 Office printer">{E(cfg.get("names", ""))}</textarea>
 <div class="muted">One per line: the address, a space, then the name you want to see. A hardware address, like a0:b1:c2:d3:e4:f5, keeps working when the device gets a different network address.</div>
-<button type="submit">Save and test</button></form>{fp}<p><a href="/">Back to report</a></p>"""
+<button type="submit">Save and test</button></form>{fp}"""
     return page("Network Report settings", body)
 
 
@@ -1616,7 +1757,7 @@ class Handler(BaseHTTPRequestHandler):
                 arg = lambda k: qs.get(k, [""])[0].strip()
                 r = build_report(arg("period"))
                 if u.path == "/":
-                    return self.send(200, render_report(r))
+                    return self.send(200, render_report(r, arg("view")))
                 if u.path in ("/domain", "/person"):
                     body = render_domain(r, arg("name").lower()) if u.path == "/domain" else render_person(r, arg("name"))
                     if body:
