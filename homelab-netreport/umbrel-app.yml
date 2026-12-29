@@ -4,7 +4,7 @@ storage:
   dataRoot: data
 category: networking
 name: Network Report
-version: "0.8.0"
+version: "0.9.0"
 tagline: A plain-English report of what your OPNsense firewall blocks and sees
 icon: https://raw.githubusercontent.com/agoeee/umbrel-apps/main/homelab-netreport/icon.svg
 description: >-
@@ -17,7 +17,7 @@ description: >-
   It keeps 60 days of history on your Umbrel and never changes anything on the firewall.
   You connect it with an OPNsense API key belonging to a user that can only view reports.
   If you use Tautulli, it can also show which Plex user and device is behind each address.
-releaseNotes: "A new layout with far less scrolling. The report is split into Home, Devices, Plex, Firewall, Ads and Traffic, with a menu down the side, or along the bottom on a phone. Home shows the main numbers and what is worth a look. On a phone, tap a row to see the rest of it."
+releaseNotes: "Two widgets for your Umbrel home screen: Network status (what is worth a look, ads blocked, internet data and Plex) and Worth a look (what to check first). An open report now reloads itself after an update, so the page can no longer look scrambled."
 developer: homelab
 website: https://opnsense.org
 dependencies: []
@@ -28,5 +28,39 @@ gallery: []
 path: ""
 defaultUsername: ""
 defaultPassword: ""
+widgets:
+  - id: "status"
+    type: "four-stats"
+    refresh: "1m"
+    endpoint: "web:8080/widgets/status"
+    link: "/?view=home"
+    example:
+      type: "four-stats"
+      link: ""
+      items:
+        - title: "Worth a look"
+          text: "2"
+          subtext: "items"
+        - title: "Ads blocked"
+          text: "18%"
+        - title: "Data, 24h"
+          text: "42.6 GB"
+        - title: "Plex"
+          text: "3"
+          subtext: "viewers"
+  - id: "look"
+    type: "list-emoji"
+    refresh: "1m"
+    endpoint: "web:8080/widgets/look"
+    link: "/?view=home#look"
+    example:
+      type: "list-emoji"
+      link: ""
+      count: "2"
+      items:
+        - emoji: "\U0001F195"
+          text: "Apple device: new"
+        - emoji: "\U0001F440"
+          text: "Living room TV: skips ad blocking"
 submitter: homelab
 submission: https://github.com/agoeee/umbrel-apps

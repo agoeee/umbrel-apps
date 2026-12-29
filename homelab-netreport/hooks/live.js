@@ -288,6 +288,8 @@
     var page = new DOMParser().parseFromString(await answer.text(), "text/html");
     var next = page.querySelector("main[data-live]");
     if (!answer.ok || !next) throw new Error("not a report");  // for example, Umbrel wants a new login
+    // After an update of the app, the styles and this script are new too, so load the whole page again.
+    if (next.dataset.version !== document.querySelector("main").dataset.version) { location.reload(); return; }
     if (at !== clears) return;
     swap(document.adoptNode(next));
     last = Date.now();

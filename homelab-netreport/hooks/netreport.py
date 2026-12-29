@@ -28,7 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import netinfo
 
-VERSION = "0.8.0"  # keep the same as version in umbrel-app.yml
+VERSION = "0.9.0"  # keep the same as version in umbrel-app.yml
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "netreport.sqlite")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
@@ -1104,7 +1104,7 @@ svg{width:21px;height:21px;flex:none;fill:none;stroke:currentColor;stroke-width:
 
 
 def page(title, body, live=False):
-    script, mark = ('<script src="/live.js" defer></script>', ' data-live class="app"') if live else ("", ' class="plain"')
+    script, mark = ('<script src="/live.js" defer></script>', f' data-live data-version="{VERSION}" class="app"') if live else ("", ' class="plain"')
     if live:
         body = '<div id="stale" class="err" hidden>This page could not update just now, so it may be out of date. It keeps trying. If this stays, reload the page.</div>' + body
     return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -1689,6 +1689,62 @@ def render_domain(r, name):
     return detail_page(r, "ads" if bl else "traffic", name, f'{E(owner) or "Website or service"}, {r["label"]}', body)
 
 
+# ---------------------------------------------------------------- widgets for the Umbrel home screen
+
+STALE = 900  # seconds without a good reading before a widget says so instead of showing old numbers as current
+
+
+def widget_trouble(cfg, now):
+    """A few words on why there are no current numbers, or an empty string."""
+    if not cfg["key"]:
+        return "Not set up"
+    with db() as conn:
+        newest = max(to_int(meta_get(conn, "dns_last_time", 0)), conn.execute("SELECT COALESCE(MAX(ts),0) t FROM fw").fetchone()["t"])
+    return "" if now - newest < STALE else "No new data"
+
+
+def widget_status(r, trouble):
+    dt, n = r["dns_tot"], len(look(r)["shown"])
+    item = lambda title, text, subtext="": dict(title=title, text=str(text), subtext=subtext)
+    if r["cfg"]["tautulli_url"] and r["cfg"]["tautulli_key"]:
+        p = len(r["people"])
+        plex = item("Plex", p, "viewer" if p == 1 else "viewers")
+    else:
+        p = len(r["plex_visitors"])
+        plex = item("Plex", p, "remote")
+    return dict(type="four-stats", refresh="1m", link="/?view=home", items=[
+        item("Network", trouble) if trouble else item("Worth a look", n or "All clear", ("item" if n == 1 else "items") if n else ""),
+        item("Ads blocked", f'{100 * dt["b"] / dt["t"]:.0f}%' if dt["t"] else "-"),
+        item("Data, 24h", fmt_bytes(sum(b or 0 for b in r["dev_bytes"].values()))), plex])
+
+
+def widget_look(r, trouble):
+    """The most serious kinds first, in the order the report uses, one row per kind when there are several."""
+    icons = {"in": "\U0001F6A8", "out": "\u26A0\uFE0F", "new": "\U0001F195", "dns": "\U0001F440"}
+    found = {}
+    for item, _ in look(r)["shown"]:
+        kind, *a = item.split("|")
+        found.setdefault(kind, []).append(a)
+    by_mac = {d["mac"]: ip for ip, d in r["names"].items()}
+
+    def words(kind, xs):
+        if kind == "in":
+            return f"Let in on port {xs[0][2]}" if len(xs) == 1 else f"{len(xs)} let in from the internet"
+        homes = list(dict.fromkeys(dev_title(r, by_mac.get(":".join(a), "") or a[0]) if kind == "new" else dev_title(r, a[0]) for a in xs))
+        if len(homes) == 1:
+            return homes[0] + {"out": ": risky port", "new": ": new", "dns": ": skips ad blocking"}[kind]
+        return f'{len(homes)} {dict(out="risky devices", new="new devices", dns="skip ad blocking")[kind]}'
+
+    rows = [dict(emoji=icons[k], text=words(k, found[k])) for k in ("in", "out", "new", "dns") if k in found]
+    if trouble:
+        rows.insert(0, dict(emoji="\U0001F50C", text=trouble))
+    n = sum(map(len, found.values()))
+    return dict(type="list-emoji", refresh="1m", link="/?view=home#look", count=str(n), items=rows[:3] or [dict(emoji="\u2705", text="All clear")])
+
+
+WIDGETS = {"/widgets/status": widget_status, "/widgets/look": widget_look}
+
+
 def render_setup(cfg, msg="", ok=False):
     def field(k, label, typ="text", hint=""):
         val = "" if typ == "password" else cfg.get(k, "")
@@ -1746,6 +1802,13 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/live.js":
             with open(LIVE_JS, encoding="utf-8") as f:
                 return self.send(200, f.read(), "text/javascript; charset=utf-8")
+        if u.path in WIDGETS:
+            try:
+                data = WIDGETS[u.path](build_report("24h"), widget_trouble(cfg, int(time.time())))
+                return self.send(200, json.dumps(data), "application/json")
+            except Exception:
+                traceback.print_exc()
+                return self.send(500, "{}", "application/json")
         if u.path == "/setup" or (u.path == "/" and not cfg["key"]):
             mac = qs.get("add", [""])[0].strip().lower()
             if MAC.fullmatch(mac) and mac not in parse_names(cfg["names"])[0]:
