@@ -27,8 +27,9 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import netinfo
+import plugins
 
-VERSION = "0.9.0"  # keep the same as version in umbrel-app.yml
+VERSION = "0.10.0"  # keep the same as version in umbrel-app.yml
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "netreport.sqlite")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
@@ -37,6 +38,7 @@ LIVE_JS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live.js")
 LISTEN_PORT = int(os.environ.get("PORT", "8080"))
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "60"))
 KEEP_DAYS = 60
+PLUGIN_SECONDS = 300  # how often to ask the firewall about its plugins
 MOST_ROWS = 200  # the longest a "top" table gets; the page shows the first few and a button for the rest
 PLAY_DAYS = 365  # Plex plays are kept longer, so someone who rarely watches is still recognized
 
@@ -53,6 +55,8 @@ DEFAULT_CONFIG = {
     "names": "",
     "tautulli_url": "",
     "tautulli_key": "",
+    "backup_url": "",
+    "backup_token": "",
 }
 
 # Plain-English names for the ports that scanners and malware look for.
@@ -157,6 +161,7 @@ CREATE TABLE IF NOT EXISTS devices (mac TEXT PRIMARY KEY, ip TEXT, name TEXT, ve
 CREATE TABLE IF NOT EXISTS rdns (ip TEXT PRIMARY KEY, name TEXT, ts INT);
 CREATE TABLE IF NOT EXISTS plays (id INTEGER PRIMARY KEY, ts INT, user TEXT, ip TEXT, player TEXT, platform TEXT);
 CREATE INDEX IF NOT EXISTS plays_ip ON plays(ip);
+CREATE TABLE IF NOT EXISTS backups (sha TEXT PRIMARY KEY, ts INT);
 CREATE TABLE IF NOT EXISTS cleared (item TEXT PRIMARY KEY, seen INT, ts INT);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 """
@@ -437,6 +442,8 @@ def classify_fw(cfg, r):
     iface, action, direction = r.get("interface"), r.get("action"), r.get("dir")
     src, dst = r.get("src", ""), r.get("dst", "")
     dport = to_int(r.get("dstport"))
+    if action == "block" and direction == "out" and (r.get("label") or "").startswith("CrowdSec"):
+        return "cs_out"
     if iface == cfg["wan_if"] and direction == "in":
         if action == "block":
             return "wan_block"
@@ -452,13 +459,27 @@ def classify_fw(cfg, r):
     return None
 
 
+def lan_sources(cfg, log):
+    """Who at home opened what: (address, port) -> [(time, device)]. By the time CrowdSec blocks something on its way
+    out, the firewall has already put its own address on it, so this is how to tell which device it was."""
+    found = {}
+    for r in log:
+        if r.get("interface") == cfg["lan_if"] and r.get("dir") == "in" and r.get("action") == "pass":
+            try:
+                ts = datetime.fromisoformat(r.get("__timestamp__") or "").timestamp()
+            except ValueError:
+                continue
+            found.setdefault((r.get("dst", ""), to_int(r.get("dstport"))), []).append((ts, r.get("src", "")))
+    return found
+
+
 def collect_firewall(cfg, conn):
     try:
         log = api_get(cfg, "/api/diagnostics/firewall/log?limit=5000") or []
     except ApiError as e:
         STATUS["errors"]["Firewall log (needs: Diagnostics: Logs: Firewall: Live View)"] = str(e)
         return
-    offset = None
+    offset, opened = None, None
     for r in log:
         kind = classify_fw(cfg, r)
         stamp = r.get("__timestamp__")
@@ -472,10 +493,16 @@ def collect_firewall(cfg, conn):
             offset = int(dt.utcoffset().total_seconds())
         if not kind:
             continue
+        src = r.get("src", "")
+        if kind == "cs_out" and (is_public(src) or src == cfg.get("firewall_ip")):
+            opened = lan_sources(cfg, log) if opened is None else opened
+            at = dt.timestamp()
+            near = {who for ts, who in opened.get((r.get("dst", ""), to_int(r.get("dstport"))), []) if -2 <= at - ts <= 120}
+            src = near.pop() if len(near) == 1 else "-"  # two devices, or none: do not guess
         conn.execute(
             "INSERT OR IGNORE INTO fw(digest, ts, kind, src, dst, sport, dport, proto, label) VALUES (?,?,?,?,?,?,?,?,?)",
             (r.get("__digest__") or hashlib.sha1(json.dumps(r, sort_keys=True).encode()).hexdigest(),
-             int(dt.timestamp()), kind, r.get("src", ""), r.get("dst", ""), to_int(r.get("srcport")),
+             int(dt.timestamp()), kind, src, r.get("dst", ""), to_int(r.get("srcport")),
              to_int(r.get("dstport")), (r.get("protoname") or "").upper(), r.get("label") or ""))
     if offset is not None:
         meta_set(conn, "utc_offset", offset)
@@ -557,6 +584,39 @@ def collect_plays(cfg, conn, now):
     meta_set(conn, "plays_at", now)
 
 
+def collect_plugins(cfg, conn, now):
+    """CrowdSec and Tailscale are optional: without the plugin, or without permission, their tab explains what to do."""
+    if now - to_int(meta_get(conn, "plugins_at", 0)) < PLUGIN_SECONDS:
+        return
+    for name, read in (("crowdsec", plugins.crowdsec), ("tailscale", plugins.tailscale)):
+        try:
+            state = dict(read(lambda path: api_get(cfg, path, timeout=30)), ts=now)
+        except (ApiError, plugins.PluginError, OSError, ValueError, TypeError, http.client.HTTPException) as e:
+            why = str(e) or type(e).__name__
+            off = "permission" if "permission denied" in why else "missing" if why == "HTTP 404" else ""
+            state = dict(off=off) if off else dict(plugin_state(conn, name), error=why)
+        meta_set(conn, "plugin_" + name, json.dumps(state))
+    if cfg["backup_url"] and cfg["backup_token"]:
+        try:
+            sha = plugins.newest_backup(cfg["backup_url"], cfg["backup_token"])
+            state = dict(sha=sha, ts=now)
+            if sha:
+                if not conn.execute("SELECT 1 FROM backups").fetchone():
+                    meta_set(conn, "backup_first", sha)  # already there when we started, so its real time is unknown
+                conn.execute("INSERT OR IGNORE INTO backups(sha, ts) VALUES (?,?)", (sha, now))
+        except (plugins.PluginError, OSError) as e:
+            state = dict(plugin_state(conn, "backup"), error=str(e))
+        meta_set(conn, "plugin_backup", json.dumps(state))
+    meta_set(conn, "plugins_at", now)
+
+
+def plugin_state(conn, name):
+    try:
+        return json.loads(meta_get(conn, "plugin_" + name, "{}"))
+    except ValueError:
+        return {}
+
+
 def lookup_names(conn, now):
     """Reverse-DNS a few of the most relevant internet addresses so people see names, not numbers."""
     since = now - 7 * 86400
@@ -565,7 +625,7 @@ def lookup_names(conn, now):
              SELECT src AS ip, COUNT(*) n FROM fw WHERE kind IN ('plex','wan_pass') AND ts>? GROUP BY src
              UNION ALL SELECT src, COUNT(*) FROM fw WHERE kind='wan_block' AND ts>? GROUP BY src
              UNION ALL SELECT dst, SUM(bytes)/1000000 FROM flows WHERE hour>? GROUP BY dst
-             UNION ALL SELECT dst, COUNT(*) FROM fw WHERE kind IN ('dns_bypass','lan_risky') AND ts>? GROUP BY dst)
+             UNION ALL SELECT dst, COUNT(*) FROM fw WHERE kind IN ('dns_bypass','lan_risky','cs_out') AND ts>? GROUP BY dst)
            WHERE ip NOT IN (SELECT ip FROM rdns WHERE ts>?)
            GROUP BY ip ORDER BY MAX(n) DESC LIMIT 60""", (since, since, since, since, now - 7 * 86400))]
 
@@ -584,6 +644,7 @@ def prune(conn, now):
     for t, col in (("dns_blocked", "hour"), ("dns_daily", "day"), ("dns_client", "hour"), ("flows", "hour")):
         conn.execute(f"DELETE FROM {t} WHERE {col}<?", (cut,))
     conn.execute("DELETE FROM rdns WHERE ts<?", (cut,))
+    conn.execute("DELETE FROM backups WHERE ts<? AND ts<(SELECT MAX(ts) FROM backups)", (cut,))
     conn.execute("DELETE FROM cleared WHERE seen<?", (cut,))
     conn.execute("DELETE FROM plays WHERE ts<?", (now - PLAY_DAYS * 86400,))
 
@@ -611,6 +672,8 @@ def collect_once():
                     meta_set(conn, "devices_at", now)
                 collect_flows(cfg, conn, now)
                 collect_plays(cfg, conn, now)
+                conn.commit()  # the plugins can take a while to answer; do not hold up "Clear" meanwhile
+                collect_plugins(cfg, conn, now)
                 if now - to_int(meta_get(conn, "rdns_at", 0)) > 900:
                     lookup_names(conn, now)
                     meta_set(conn, "rdns_at", now)
@@ -641,6 +704,9 @@ PERIODS = {"24h": (86400, "the last 24 hours"), "7d": (7 * 86400, "the last 7 da
            "60d": (60 * 86400, "the last 60 days")}
 
 
+BY_CROWDSEC = "label LIKE 'CrowdSec%'"  # its firewall rules are named "CrowdSec (IPv4) in" and so on
+
+
 def build_trends(conn, period, now, offset, first_run):
     """Totals per hour (24h) or per day, oldest first, with empty hours and days filled in as zero."""
     secs = PERIODS[period][0]
@@ -660,6 +726,8 @@ def build_trends(conn, period, now, offset, first_run):
     return dict(size=size, starts=starts, current=current,
                 blocked=series("fw", "ts", "COUNT(*)", "kind='wan_block'"),
                 plex=series("fw", "ts", "COUNT(*)", "kind='plex'"),
+                cs_in=series("fw", "ts", "COUNT(*)", f"kind='wan_block' AND {BY_CROWDSEC}"),
+                cs_out=series("fw", "ts", "COUNT(*)", "kind='cs_out'"),
                 dns_blocked=series("dns_client", "hour", "SUM(blocked)"),
                 dns_allowed=series("dns_client", "hour", "SUM(total-blocked)"),
                 flow_starts=flow_starts, data=series("flows", "hour", "SUM(bytes)")[:len(flow_starts)])
@@ -753,6 +821,22 @@ def build_report(period):
                       AND {after("'dns|'||src")} GROUP BY src, dst, dport ORDER BY n DESC LIMIT 15""", since)
         risky = q(f"""SELECT src, dst, dport, COUNT(*) n, MAX(ts) last FROM fw WHERE kind='lan_risky' AND ts>?
                      AND {after("'out|'||src||'|'||dst||'|'||dport")} GROUP BY src, dst, dport ORDER BY n DESC LIMIT 15""", since)
+        cs = dict(
+            total=q(f"SELECT COUNT(*) n, COUNT(DISTINCT src) s FROM fw WHERE kind='wan_block' AND {BY_CROWDSEC} AND ts>?", since)[0],
+            sources=q(f"""SELECT src, COUNT(*) n, COUNT(DISTINCT dport) p, MAX(ts) last FROM fw WHERE kind='wan_block' AND {BY_CROWDSEC}
+                          AND ts>? GROUP BY src ORDER BY n DESC LIMIT ?""", since, MOST_ROWS),
+            out=q("""SELECT src, dst, GROUP_CONCAT(DISTINCT dport) ports, COUNT(*) n, MAX(ts) last FROM fw WHERE kind='cs_out' AND ts>?
+                     GROUP BY src, dst ORDER BY n DESC LIMIT ?""", since, MOST_ROWS),
+            look=q(f"""SELECT src, COUNT(*) n, COUNT(DISTINCT dst) d, MAX(ts) last FROM fw WHERE kind='cs_out' AND ts>? AND {after("'bad|'||src")}
+                       GROUP BY src ORDER BY n DESC""", since),
+            plex=q(f"""SELECT src, COUNT(*) n, MAX(ts) last FROM fw WHERE kind='wan_block' AND {BY_CROWDSEC} AND ts>? AND dport=?
+                       GROUP BY src ORDER BY last DESC""", since, to_int(cfg["plex_port_outside"])),
+            ever=bool(q(f"SELECT 1 FROM fw WHERE kind IN ('wan_block','cs_out') AND {BY_CROWDSEC} LIMIT 1")))
+        # Only people who have played something from that address, so not every scanner that tries the Plex port
+        cs["viewers"] = [x for x in cs["plex"] if x["src"] in who and x["last"] > (cleared[f'viewer|{x["src"]}']["seen"] if f'viewer|{x["src"]}' in cleared else 0)]
+        plug = {k: plugin_state(conn, k) for k in ("crowdsec", "tailscale", "backup")}
+        backups = q("SELECT * FROM backups ORDER BY ts DESC LIMIT ?", MOST_ROWS)
+        backup_first = meta_get(conn, "backup_first", "")
         # Which devices did these at all, cleared or not: device -> last time
         skipped_dns = {x["src"]: x["last"] for x in q("SELECT src, MAX(ts) last FROM fw WHERE kind='dns_bypass' AND ts>? GROUP BY src", since)}
         used_risky = {x["src"] for x in q("SELECT DISTINCT src FROM fw WHERE kind='lan_risky' AND ts>?", since)}
@@ -779,7 +863,7 @@ def build_report(period):
         out_by_ip = q("SELECT dst ip, SUM(bytes) n FROM flows WHERE hour>=? GROUP BY dst", hour_of(since))
         in_by_ip = q("SELECT src ip, COUNT(*) n FROM fw WHERE kind='wan_block' AND ts>? GROUP BY src", since)
 
-    return dict(dev_dns=dev_dns, dev_bytes=dev_bytes, out_countries=by_country(out_by_ip), in_countries=by_country(in_by_ip),
+    return dict(cs=cs, plug=plug, backups=backups, backup_first=backup_first, dev_dns=dev_dns, dev_bytes=dev_bytes, out_countries=by_country(out_by_ip), in_countries=by_country(in_by_ip),
                 cfg=cfg, period=period, label=label, secs=secs, now=now, offset=offset, names=names, rdns=rdns,
                 wan_total=wan_total, top_ports=top_ports, top_sources=top_sources, trends=trends,
                 plex_visitors=plex_visitors, plex_bytes=plex_bytes, who=who, people=people, other_in=other_in, dns_tot=dns_tot,
@@ -1003,7 +1087,7 @@ CSS = """
 @media (prefers-color-scheme:dark){:root{--bg:#0e1218;--card:#171d26;--ink:#e8ebf0;--muted:#96a3b4;--line:#27303c;--accent:#6c9cff;--warn:#f0a34a;--ok:#4cc47f;--s1:#338ced;--s2:#e76624}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin:0 0 16px}
-h1{font-size:26px;line-height:1.2;margin:0;letter-spacing:-.01em;overflow-wrap:anywhere}h2{font-size:18px;margin:0 0 4px}h3{font-size:15px;margin:16px 0 4px}
+h1{font-size:26px;line-height:1.2;margin:0;letter-spacing:-.01em;overflow-wrap:anywhere}h2{font-size:18px;margin:0 0 4px}h3,h4{font-size:15px;margin:16px 0 4px}h4{margin-top:22px}
 .sub{color:var(--muted);margin:2px 0 0}.why{color:var(--muted);margin:0 0 10px}
 .why{color:var(--muted);margin:0 0 12px}.tbl{border:1px solid var(--line);border-radius:10px;overflow-x:auto;margin:8px 0}
 table{width:100%;border-collapse:collapse;font-size:14px}th{text-align:left;color:var(--muted);font-size:13px;font-weight:600;background:var(--bg);border-bottom:1px solid var(--line);padding:8px 10px;white-space:nowrap}
@@ -1123,6 +1207,7 @@ VIEWS = {
     "firewall": ("Firewall", svg("M12 3l8 3v6c0 5-3.500 7.500-8 9-4.500-1.500-8-4-8-9V6zM9 12l2 2 4-4")),
     "ads": ("Ads", svg("M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM5.700 5.700l12.600 12.600")),
     "traffic": ("Traffic", svg("M8 20V5M4 9l4-4 4 4M16 4v15M12 15l4 4 4-4")),
+    "plugins": ("Plugins", svg("M9 3v5M15 3v5M6 8h12v4a6 6 0 0 1-12 0zM12 18v3")),
 }
 GEAR = svg("M4 7h9M17 7h3M4 17h3M11 17h9M15 4.500v5M9 14.500v5")
 
@@ -1134,11 +1219,11 @@ def view_link(r, view, text, cls="", extra=""):
 
 def frame(r, view, title, sub, body, home=True):
     """A page with the section menu: down the side on a computer, along the bottom on a phone."""
-    counts = {"home": len(look(r)["shown"]), "devices": len(r["unnamed"])}
+    counts = {"home": len(look(r)["shown"]), "devices": len(r["unnamed"]), "plugins": len(problems(r))}
     menu = ""
     for k, (name, icon) in VIEWS.items():
         n = counts.get(k)
-        badge = f'<span class="badge{" warn" if k == "home" else ""}">{n}</span>' if n else ""
+        badge = f'<span class="badge{" warn" if k in ("home", "plugins") else ""}">{n}</span>' if n else ""
         menu += view_link(r, k, f"{icon}<span>{name}</span>{badge}", "on" if k == view else "", ' aria-current="page"' if k == view and home else "")
     if home:
         right = '<div class="periods" role="group" aria-label="Period">' + "".join(
@@ -1257,6 +1342,9 @@ def trend(r, which):
     elif which == "ads":
         fig = time_chart(r, f"Name lookups per {each}", "Every site or service your devices asked for.",
                          t["starts"], [("Allowed", "s1", t["dns_allowed"]), ("Ads and trackers blocked", "s2", t["dns_blocked"])])
+    elif which == "crowdsec":
+        fig = time_chart(r, f"Blocked by CrowdSec per {each}", "Traffic to and from addresses on its list.",
+                         t["starts"], [("Coming in", "s1", t["cs_in"]), ("Going out", "s2", t["cs_out"])], empty="Nothing blocked by CrowdSec in this period.")
     elif which == "traffic":
         fig = time_chart(r, f"Internet data per {each}", "Sent and received by all devices. Added after each hour ends.",
                          t["flow_starts"], [("Data", "s1", t["data"])], fmt_bytes, short_bytes, "No traffic totals yet. These fill in once an hour.")
@@ -1312,7 +1400,7 @@ def render_unnamed(r):
                     "Every device seen in this period has a name."))
 
 
-ITEM = re.compile(r"(\d{1,12})\|((?:in|out)\|[0-9a-f:.]+\|[0-9a-f:.]+\|\d{1,5}|dns\|[0-9a-f:.]+|new\|[0-9a-f:]{17})")
+ITEM = re.compile(r"(\d{1,12})\|((?:in|out)\|[0-9a-f:.]+\|[0-9a-f:.]+\|\d{1,5}|(?:dns|viewer)\|[0-9a-f:.]+|bad\|(?:-|[0-9a-f:.]+)|new\|[0-9a-f:]{17})")
 
 
 def clear_form(r, action, items, text):
@@ -1320,6 +1408,10 @@ def clear_form(r, action, items, text):
     hidden = "".join(f'<input type="hidden" name="item" value="{seen}|{E(item)}">' for item, seen in items)
     return (f'<form method="post" action="/{action}" class="clear"><input type="hidden" name="period" value="{r["period"]}">'
             f'{hidden}<button type="submit">{text}</button></form>')
+
+
+def home_dev(r, ip):
+    return "<b>Something at home</b>" if ip == "-" else dev_name(r, ip)
 
 
 def cleared_text(r, item):
@@ -1330,6 +1422,10 @@ def cleared_text(r, item):
         return f"{dev_name(r, a[0])} connected to {net_inline(r, a[1])} on port {a[2]}"
     if kind == "dns":
         return f"{dev_name(r, a[0])} asked an outside DNS server"
+    if kind == "bad":
+        return f"{home_dev(r, a[0])} tried to reach an address on CrowdSec's list"
+    if kind == "viewer":
+        return f"CrowdSec blocked {net_inline(r, a[0])}, which has used your Plex"
     ip = next((ip for ip, d in r["names"].items() if d["mac"] == a[0]), "")
     return "New device joined: " + (f'{dev_name(r, ip)} <span class="muted">({E(a[0])})</span>' if ip else E(a[0]))
 
@@ -1360,7 +1456,13 @@ def look(r):
         skips.append(row(f"dns|{src}", r["skipped_dns"][src], dev_name(r, src),
                          f'Asked {E(servers)}, {times(sum(x["n"] for x in xs))}, last {ago(max(x["last"] for x in xs), now)}.'))
     new = [row(f'new|{d["mac"]}', d["first_seen"], dev_name(r, d["ip"]), f'{E(d["mac"])}, first seen {fmt_time(d["first_seen"], off)}.') for d in r["new_devs"]]
-    groups = [("Let in from the internet, other than Plex", "If you did not set up a port forward for this, look at the rule in OPNsense.", came_in),
+    bad = [row(f'bad|{x["src"]}', x["last"], home_dev(r, x["src"]),
+               f'{times(x["n"]).capitalize()}, {x["d"]} address{"es" if x["d"] > 1 else ""}, last {ago(x["last"], now)}. CrowdSec blocked it. {view_link(r, "plugins", "See where to")}') for x in r["cs"]["look"]]
+    viewers = [row(f'viewer|{x["src"]}', x["last"], ", ".join(person(r, w["user"]) for w in r["who"][x["src"]][:3]),
+                   f'{net_inline(r, x["src"])} was stopped {times(x["n"])}, last {ago(x["last"], now)}.') for x in r["cs"]["viewers"]]
+    groups = [("Plex viewers blocked by CrowdSec", "Someone who has watched from this address cannot reach Plex now. Often a VPN or a shared phone network. To let them in, run cscli decisions delete --ip and the address in the OPNsense shell.", viewers),
+              ("Tried to reach a known bad address", "CrowdSec stopped these. One device doing this over and over deserves a check. Bitcoin, Tor and torrent apps do it normally, because they contact many strangers.", bad),
+              ("Let in from the internet, other than Plex", "If you did not set up a port forward for this, look at the rule in OPNsense.", came_in),
               ("Risky connections going out", "Unusual for a home device; worth checking what it is doing.", risky),
               ("New devices", "If you do not recognize one, change your Wi-Fi password.", new),
               ("Skipping your ad blocking", "They asked an outside DNS server instead of your firewall. Usually harmless: common for TVs, streaming boxes and servers.", skips)]
@@ -1414,6 +1516,7 @@ def view_home(r):
         rows = "".join(f'<div class="line"><div>{dev_name(r, d["ip"])}</div>{"<span class=" + chr(34) + "tag new" + chr(34) + ">New</span>" if d["is_new"] else ""}</div>' for d in r["unnamed"][:4])
         side += (f'<section class="card"><div class="head"><h2>Unidentified devices <span class="badge">{n}</span></h2></div>{rows}'
                  + f'<a class="go" href="/?view=devices&amp;period={r["period"]}#Unidentified">Identify them &rarr;</a>' + "</section>")
+    side += plugin_card(r)
     bars = bar_chart("", [(dev_link(r, x["src"]), x["b"]) for x in r["out_by_dev"][:6]], fmt_bytes)
     if bars:
         side += f'<section class="card"><h2>Busiest devices</h2>{bars}{view_link(r, "traffic", "See where it went &rarr;", "go")}</section>'
@@ -1513,12 +1616,160 @@ def view_traffic(r):
                  bar_chart("Data by country", [(E(c), n) for c, n, _ in r["out_countries"]], fmt_bytes)))) + "</section>"
 
 
+# ---------------------------------------------------------------- plugins
+
+def problems(r):
+    """[(plugin, what is wrong)] for things that need fixing, as plain text."""
+    if "problems" in r:
+        return r["problems"]
+    now, out = r["now"], []
+    cs, ts, bk = (r["plug"][k] for k in ("crowdsec", "tailscale", "backup"))
+    if cs.get("error"):
+        out.append(("CrowdSec", f'could not be read: {cs["error"]}'))
+    elif cs.get("ts"):
+        live = [b for b in cs["bouncers"] if b["valid"] and cs["ts"] - b["seen"] < plugins.BOUNCER_LATE]
+        if not live:
+            out.append(("CrowdSec", "its blocker has not checked in, so listed addresses may not be blocked. Restart CrowdSec in OPNsense."))
+    if ts.get("error"):
+        out.append(("Tailscale", ts["error"] if "not running" in ts["error"] else f'could not be read: {ts["error"]}'))
+    elif ts.get("ts"):
+        left = ts["me"]["expires"] - now
+        if ts["state"] != "Running":
+            out.append(("Tailscale", f'is not connected ({ts["state"]}). Sign the firewall in again from OPNsense.'))
+        elif ts["me"]["expires"] and left < plugins.KEY_WARN:
+            out.append(("Tailscale", "the firewall's sign-in has expired" if left < 0 else f"the firewall's sign-in expires in {max(1, left // 86400)} days. Renew it, or turn off key expiry for it in the Tailscale admin page."))
+    if bk.get("error"):
+        out.append(("Config backup", f'could not be checked: {bk["error"]}'))
+    elif bk.get("ts") and not bk["sha"]:
+        out.append(("Config backup", "the repository is empty, so nothing has been backed up yet"))
+    r["problems"] = out
+    return out
+
+
+def plugin_lines(r):
+    """[(name, tab, a few words, ok or None when not connected)]"""
+    wrong = {name for name, _ in problems(r)}
+    cs, ts, bk = (r["plug"][k] for k in ("crowdsec", "tailscale", "backup"))
+    n, peers, last = r["cs"]["total"]["n"], ts.get("peers") or [], r["backups"][0] if r["backups"] else None
+    logged = r["cs"]["ever"]
+    lines = [("CrowdSec", "CrowdSec", f"{n:,} blocked" if logged else "running", logged or cs.get("ts")),
+             ("Tailscale", "Tailscale", f'{sum(p["online"] for p in peers)} of {len(peers)} devices online', ts.get("ts")),
+             ("Config backup", "Config-backup", f'last new one {ago(last["ts"], r["now"])}' if last and last["sha"] != r["backup_first"] else "nothing newer since you connected it", bk.get("ts"))]
+    return [(name, tab, "needs attention", False) if name in wrong else (name, tab, words, True) if on else (name, tab, "not connected", None)
+            for name, tab, words, on in lines]
+
+
+def plugin_card(r):
+    tag = {True: '<span class="tag">OK</span>', False: '<span class="tag new">Check</span>', None: '<span class="tag off">Off</span>'}
+    rows = "".join(f'<div class="line"><div><a href="/?view=plugins&amp;period={r["period"]}#{tab}"><b>{name}</b></a> <span class="muted">{E(words)}</span></div>{tag[ok]}</div>'
+                   for name, tab, words, ok in plugin_lines(r))
+    return f'<section class="card"><h2>Plugins</h2>{rows}</section>'
+
+
+def connect(r, name, privilege, state, warning):
+    """What to do when a plugin's own data is not available."""
+    if state.get("off") == "missing":
+        return f'<p class="empty">OPNsense does not have the {name} plugin, or it is an older version.</p>'
+    if state.get("off") != "permission":
+        return "" if state.get("ts") else f'<p class="empty">Waiting for the first answer from {name}.</p>'
+    return (f'<div class="okmsg"><b>Optional: show more from {name}.</b> In OPNsense, open <b>System &rarr; Access &rarr; Groups</b>, edit the report group and add the privilege <b>{privilege}</b>, '
+            f'and also <b>System: Deny config write</b>. This page fills in within five minutes.<br><span class="muted">{warning}</span></div>')
+
+
+def stale_note(r, state):
+    return f'<p class="muted note">Last read {ago(state["ts"], r["now"])}.</p>' if state.get("ts") and r["now"] - state["ts"] > 3 * PLUGIN_SECONDS else ""
+
+
+def tab_crowdsec(r):
+    cs, c, now = r["plug"]["crowdsec"], r["cs"], r["now"]
+    port = r["cfg"]["plex_port_outside"]
+    head = intro("Addresses with a bad reputation, blocked in both directions.",
+                 "CrowdSec shares a list of addresses caught attacking others. Most of these would have been blocked anyway, because nothing at home is open to them. "
+                 "It matters most for what you do have open, such as Plex.")
+    if not c["ever"]:
+        head += '<div class="okmsg">No blocks recorded yet. They appear here only if <b>Enable log for rules</b> is ticked in OPNsense under <b>Services &rarr; CrowdSec &rarr; Settings</b>.</div>'
+    pairs = [("Blocked coming in", f'{c["total"]["n"]:,} from {c["total"]["s"]:,} addresses'), ("Blocked going out", f'{sum(x["n"] for x in c["out"]):,}'),
+             ("Tried your Plex port", f'{sum(x["n"] for x in c["plex"]):,} from {len(c["plex"]):,} addresses' + (f'; {len(c["viewers"])} known viewer' + ("s" if len(c["viewers"]) > 1 else "") if c["viewers"] else "; none are known viewers"))]
+    if cs.get("ts"):
+        pairs += [("Blocker", "<br>".join(f'{E(b["name"])}: {"checked in " + ago(b["seen"], now) if b["seen"] else "never checked in"}{"" if b["valid"] else ", revoked"}' for b in cs["bouncers"]) or "none")]
+    out = head + facts(pairs) + stale_note(r, cs)
+    out += "<h4>Stopped going out</h4>" + '<p class="why">A device at home tried to reach a listed address. "Something at home" means the firewall log did not show which one.</p>' + table(
+        ["Device", Col("Address", show="sub"), Col("Owner of the address", "Owner"), PLACE, "Ports", Col("Times", show="lead"), "Last"],
+        [[Cell(home_dev(r, x["src"]), dev_title(r, x["src"])), *net_cells(r, x["dst"]), E(x["ports"] or ""), num(x["n"]), since_cell(x["last"], now)] for x in c["out"]],
+        "No device tried to reach a listed address.")
+    out += "<h4>Stopped coming in</h4>" + table(
+        ["Address", Col("Owner of the address", "Owner", show="sub"), PLACE, Col("Attempts", show="lead"), "Ports tried", "Last"],
+        [[*net_cells(r, x["src"]), num(x["n"]), num(x["p"]), since_cell(x["last"], now)] for x in c["sources"]], "Nothing blocked by CrowdSec in this period.")
+
+    def who(a):
+        return net_name(r, a) if is_public(a) else E(a)
+
+    if cs.get("ts"):
+        out += "<h4>Attacks on the firewall itself</h4>" + '<p class="why">Found in the firewall\'s own logs. Usually empty, which is good.</p>' + table(
+            ["Address", Col("Kind", "Kind", show="sub"), Col("When", show="lead")], [[who(a["who"]), named(a["reason"]), since_cell(a["ts"], now) if a["ts"] else UNKNOWN] for a in cs["alerts"]], "None found.")
+        out += "<h4>Banned by your own firewall</h4>" + '<p class="why">Does not include the shared list, which has thousands of addresses.</p>' + table(
+            ["Address", Col("Reason", "Reason", show="sub"), "Action", Col("Time left", sort=False, show="lead")], [[who(b["who"]), named(b["reason"]), named(b["action"]), E(b["left"])] for b in cs["bans"]], "No bans right now.")
+    return out + connect(r, "CrowdSec", "CrowdSec", cs, "Adds bans, detected attacks and whether the blocker is running. OPNsense has no view-only privilege for CrowdSec: "
+                         "this app only reads, but someone who stole its key could lift bans or stop CrowdSec.")
+
+
+def tab_tailscale(r):
+    ts, now = r["plug"]["tailscale"], r["now"]
+    head = intro("Your private network for reaching home from anywhere.", "Direct means two devices talk straight to each other, which is fastest. Relayed goes through one of Tailscale's servers, still encrypted. "
+                 "Data is what the firewall itself exchanged with that device since Tailscale last started.")
+    if not ts.get("ts"):
+        return head + connect(r, "Tailscale", "Tailscale", ts, "OPNsense has no view-only privilege for Tailscale: this app only reads the status, but someone who stole its key could read the plugin's "
+                              "settings, including a saved sign-in key, or stop Tailscale. Skip this if you would rather not.")
+    me = ts["me"]
+    out = head + stale_note(r, ts) + facts([
+        ("This firewall", f'{E(me["name"])} <span class="muted">{E(me["ip"])}</span>'), ("State", "Connected" if ts["state"] == "Running" else E(ts["state"])), ("Version", E(ts["version"])),
+        ("Shares", E(", ".join(me["routes"])) or "no home networks"), ("Exit node", "Yes, devices can send all their internet traffic through home" if me["exit"] else "No"),
+        ("Sign-in expires", fmt_date(me["expires"], r["offset"]) if me["expires"] else "Never")])
+    if ts["health"]:
+        out += '<div class="err">Tailscale says:<ul>' + "".join(f"<li>{E(h)}</li>" for h in ts["health"]) + "</ul></div>"
+    rows = []
+    for p in sorted(ts["peers"], key=lambda p: (not p["online"], p["name"].lower())):
+        path = ("Direct" if p["direct"] else "Relayed") if p["active"] else ""
+        rows.append([Cell(f'<b>{E(p["name"])}</b> <span class="muted">{E(p["ip"])}</span>', p["name"]), named(p["os"]), Cell(f'<span class="tag{"" if p["online"] else " off"}">{"Online" if p["online"] else "Offline"}</span>', p["online"] * 1, "Online" if p["online"] else "Offline"),
+                     Cell("now", now) if p["online"] else since_cell(p["seen"], now) if p["seen"] else UNKNOWN, Cell(path or '<span class="muted">idle</span>', path), size(p["rx"] + p["tx"]),
+                     Cell(fmt_date(p["expires"], r["offset"]) if p["expires"] else "never", p["expires"] or 9999999999)])
+    return out + table(["Device", Col("System", "System", show="sub"), Col("Status", "Status", show="lead"), "Last seen", "Connection", "Data", "Sign-in expires"], rows, "No other devices on your Tailscale network.")
+
+
+def tab_backup(r):
+    bk, now, off = r["plug"]["backup"], r["now"], r["offset"]
+    head = intro("Copies of your firewall's settings in your own Git repository.", "OPNsense saves every settings change and sends new ones once a night. If you changed nothing, there is nothing new to send, so a quiet week here is normal. "
+                 "This app only checks the newest version number. It never downloads the backups, because they contain password hashes and keys.")
+    if not r["cfg"]["backup_url"]:
+        return head + ('<div class="okmsg"><b>Not connected.</b> In Gitea, open the backup repository, then <b>Settings &rarr; Deploy Keys &rarr; Generate HTTP Token</b>. Leave write access off. '
+                       'Enter the repository address and the token in <a href="/setup#backup_url">Settings</a>.</div>')
+    if not bk.get("ts"):
+        return head + '<p class="empty">Not checked yet.</p>'
+    last = r["backups"][0] if r["backups"] else None
+    old = lambda b: b["sha"] == r["backup_first"]
+    out = head + stale_note(r, bk) + facts([("Repository", E(r["cfg"]["backup_url"])), ("Last checked", ago(bk["ts"], now)),
+                                            ("Newest backup", (f"already there on {fmt_time(last['ts'], off)}" if old(last) else f"arrived {ago(last['ts'], now)}") if last else "none")])
+    rows = [[Cell(f'{"before " if old(b) else ""}{fmt_time(b["ts"], off)}', b["ts"]), Cell(f'<code>{E(b["sha"][:10])}</code>', b["sha"])] for b in r["backups"]]
+    return out + "<h4>Backups seen</h4>" + '<p class="why">Several changes sent together show as one line. Gitea lists each change.</p>' + table(["Arrived", Col("Version", show="lead")], rows, "None yet.")
+
+
+def fmt_date(ts, offset):
+    d = datetime.fromtimestamp(ts, timezone(timedelta(seconds=offset)))
+    return f'{d.strftime("%b")} {d.day}, {d.year}'
+
+
+def view_plugins(r):
+    wrong = "".join(f"<li><b>{name}:</b> {E(what)}</li>" for name, what in problems(r))
+    return ((f'<div class="err">Needs attention<ul>{wrong}</ul></div>' if wrong else "") + trend(r, "crowdsec")
+            + f'<section class="card">{tabs(("CrowdSec", tab_crowdsec(r)), ("Tailscale", tab_tailscale(r)), ("Config backup", tab_backup(r)))}</section>')
+
+
 def render_report(r, view):
     """One section of the report. An unknown name shows Home."""
     now = r["now"]
     pages = {"home": (view_home, "What happened on your home network"), "devices": (view_devices, "Everything seen on your home network"),
              "plex": (view_plex, "Who reached your Plex server"), "firewall": (view_firewall, "What the internet tried, and was blocked"),
-             "ads": (view_ads, "Ads and trackers blocked"), "traffic": (view_traffic, "What is leaving the house")}
+             "ads": (view_ads, "Ads and trackers blocked"), "traffic": (view_traffic, "What is leaving the house"), "plugins": (view_plugins, "Extra protection and tools on the firewall")}
     view = view if view in pages else "home"
     build, sub = pages[view]
     notes = ""
@@ -1720,7 +1971,7 @@ def widget_status(r, trouble):
 
 def widget_look(r, trouble):
     """The most serious kinds first, in the order the report uses, one row per kind when there are several."""
-    icons = {"in": "\U0001F6A8", "out": "\u26A0\uFE0F", "new": "\U0001F195", "dns": "\U0001F440"}
+    icons = {"viewer": "\U0001F3AC", "bad": "\U0001F6D1", "in": "\U0001F6A8", "out": "\u26A0\uFE0F", "new": "\U0001F195", "dns": "\U0001F440"}
     found = {}
     for item, _ in look(r)["shown"]:
         kind, *a = item.split("|")
@@ -1728,14 +1979,18 @@ def widget_look(r, trouble):
     by_mac = {d["mac"]: ip for ip, d in r["names"].items()}
 
     def words(kind, xs):
+        if kind == "viewer":
+            return "Plex viewer blocked" if len(xs) == 1 else f"{len(xs)} Plex viewers blocked"
+        if kind == "bad" and xs[0][0] == "-" and len(xs) == 1:
+            return "Bad address blocked"
         if kind == "in":
             return f"Let in on port {xs[0][2]}" if len(xs) == 1 else f"{len(xs)} let in from the internet"
         homes = list(dict.fromkeys(dev_title(r, by_mac.get(":".join(a), "") or a[0]) if kind == "new" else dev_title(r, a[0]) for a in xs))
         if len(homes) == 1:
-            return homes[0] + {"out": ": risky port", "new": ": new", "dns": ": skips ad blocking"}[kind]
-        return f'{len(homes)} {dict(out="risky devices", new="new devices", dns="skip ad blocking")[kind]}'
+            return homes[0] + {"bad": ": bad address", "out": ": risky port", "new": ": new", "dns": ": skips ad blocking"}[kind]
+        return f'{len(homes)} {dict(bad="tried bad addresses", out="risky devices", new="new devices", dns="skip ad blocking")[kind]}'
 
-    rows = [dict(emoji=icons[k], text=words(k, found[k])) for k in ("in", "out", "new", "dns") if k in found]
+    rows = [dict(emoji=icons[k], text=words(k, found[k])) for k in ("viewer", "in", "bad", "out", "new", "dns") if k in found]
     if trouble:
         rows.insert(0, dict(emoji="\U0001F50C", text=trouble))
     n = sum(map(len, found.values()))
@@ -1765,6 +2020,8 @@ def render_setup(cfg, msg="", ok=False):
 {field("lan_if", "LAN interface name", hint="For example igc0. See Interfaces, Assignments in OPNsense")}
 {field("tautulli_url", "Tautulli address (optional)", hint="Shows who is behind each Plex address. For example http://192.168.1.10:8181. Clear it to disconnect")}
 {field("tautulli_key", "Tautulli API key", "password", "In Tautulli: Settings, Web Interface, API key. Tautulli has no read-only keys, so keep this one private. This app only reads the play history, and does not store what was watched")}
+{field("backup_url", "Config backup repository (optional)", hint="Where OPNsense's Git backup goes. For example http://192.168.1.10:8085/me/opnsense.git. Clear it to disconnect")}
+{field("backup_token", "Config backup token", "password", "In Gitea: the repository's Settings, Deploy Keys, Generate HTTP Token, without write access. This app only checks the newest version number and never downloads the backups")}
 <label for="names">Device names</label>
 <textarea id="names" name="names" spellcheck="false" placeholder="192.168.1.20 Office printer">{E(cfg.get("names", ""))}</textarea>
 <div class="muted">One per line: the address, a space, then the name you want to see. A hardware address, like a0:b1:c2:d3:e4:f5, keeps working when the device gets a different network address.</div>
@@ -1865,6 +2122,14 @@ class Handler(BaseHTTPRequestHandler):
                 new["tautulli_key"] = form["tautulli_key"]
             if not new["tautulli_url"]:
                 new["tautulli_key"] = ""
+        if "backup_url" in form:
+            new["backup_url"] = form["backup_url"].rstrip("/")
+            if new["backup_url"] != cfg["backup_url"]:
+                new["backup_token"] = ""  # never send a saved token to a different address
+            if form.get("backup_token"):
+                new["backup_token"] = form["backup_token"]
+            if not new["backup_url"]:
+                new["backup_token"] = ""
         new["url"] = new["url"].rstrip("/")
         if not new["url"].startswith("https://"):
             return self.send(200, render_setup(new, "The OPNsense address must start with https://"))
@@ -1884,8 +2149,20 @@ class Handler(BaseHTTPRequestHandler):
             except (ApiError, OSError) as e:
                 new["tautulli_key"] = cfg["tautulli_key"] if new["tautulli_url"] == cfg["tautulli_url"] else ""
                 return self.send(200, render_setup(new, f"Nothing was saved. Could not read from Tautulli: {e}"))
+        if new["backup_url"]:
+            if not new["backup_token"]:
+                return self.send(200, render_setup(new, "Enter the config backup token too, or clear the repository address."))
+            try:
+                plugins.newest_backup(new["backup_url"], new["backup_token"])
+            except (plugins.PluginError, OSError, ValueError) as e:
+                new["backup_token"] = cfg["backup_token"] if new["backup_url"] == cfg["backup_url"] else ""
+                return self.send(200, render_setup(new, f"Nothing was saved. Could not check the config backup: {e}"))
         save_config(new)
         with db() as conn:
+            meta_set(conn, "plugins_at", 0)
+            if new["backup_url"] != cfg["backup_url"]:
+                conn.execute("DELETE FROM backups")
+                meta_set(conn, "plugin_backup", "{}")
             if new["tautulli_url"] != cfg["tautulli_url"]:
                 conn.execute("DELETE FROM plays")
                 meta_set(conn, "plays_at", 0)

@@ -4,7 +4,7 @@ storage:
   dataRoot: data
 category: networking
 name: Network Report
-version: "0.9.0"
+version: "0.10.0"
 tagline: A plain-English report of what your OPNsense firewall blocks and sees
 icon: https://raw.githubusercontent.com/agoeee/umbrel-apps/main/homelab-netreport/icon.svg
 description: >-
@@ -17,7 +17,7 @@ description: >-
   It keeps 60 days of history on your Umbrel and never changes anything on the firewall.
   You connect it with an OPNsense API key belonging to a user that can only view reports.
   If you use Tautulli, it can also show which Plex user and device is behind each address.
-releaseNotes: "Two widgets for your Umbrel home screen: Network status (what is worth a look, ads blocked, internet data and Plex) and Worth a look (what to check first). An open report now reloads itself after an update, so the page can no longer look scrambled."
+releaseNotes: "New Plugins page. CrowdSec: what it blocked in both directions, which device tried to reach a bad address, and whether it is blocking someone who uses your Plex. Tailscale: who is online and when the firewall's sign-in expires. Config backup: when the newest backup reached your Git repository. CrowdSec blocks work straight away; the rest is optional and explained on the page."
 developer: homelab
 website: https://opnsense.org
 dependencies: []

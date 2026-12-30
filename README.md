@@ -12,6 +12,7 @@ A plain-English report of what an OPNsense firewall blocks and sees:
 - **Firewall**: what scanners on the internet were looking for, who knocked most, and from which countries.
 - **Ads**: the top blocked domains, and which devices tried to reach them.
 - **Traffic**: the busiest devices, where their data went, and what they looked up.
+- **Plugins**: what CrowdSec blocked in both directions, who is on your Tailscale network, and when the newest configuration backup reached your Git repository.
 
 On a phone, tap a row to see the rest of it.
 
@@ -55,6 +56,20 @@ If you run [Tautulli](https://tautulli.com) 2.18 or newer, enter its address and
 - Tautulli has no read-only keys, so this key could do more than read. The app only requests the play history, and keeps the key in its own settings file on the Umbrel.
 - It stores the user, time, address and device of each play for up to a year. It does not store what was watched.
 - Names are matched by address. Someone who only browsed, or whose address changed since they last played something, shows as no match.
+
+### 5. Optional: more on the Plugins page
+
+**CrowdSec blocks** need nothing extra here, only **Enable log for rules** ticked in OPNsense under **Services → CrowdSec → Settings**.
+
+**Bans, detected attacks and Tailscale status** need more privileges for the `report-readonly` group:
+
+- **CrowdSec**, for bans, detected attacks and whether its blocker is running.
+- **Tailscale**, for the devices on your Tailscale network and when the firewall's sign-in expires.
+- **System: Deny config write**, whenever you add either one.
+
+OPNsense has no view-only version of the first two. The app only ever sends read requests, but with them its key is no longer strictly read-only: someone who stole it could lift CrowdSec bans, stop either service, or read the Tailscale plugin's settings, including a saved sign-in key. Leave them out if you prefer; the rest keeps working.
+
+**Config backup** checks the repository that OPNsense's `os-git-backup` plugin sends to. In Gitea, open that repository, then **Settings → Deploy Keys → Generate HTTP Token**, without write access. Enter the repository address and token in the app's **Settings** page. The app only asks for the newest version number. It never downloads the backups, which contain password hashes and keys, but the token could be used to, so keep it private.
 
 ## Homelab Widgets (`homelab-widgets`)
 
